@@ -198,6 +198,14 @@ class MainActivity : AppCompatActivity() {
         tvDeviceIp = findViewById(R.id.tv_device_ip)
         tvWifiName = findViewById(R.id.tv_wifi_name)
         refreshWifiName()
+        findViewById<Button>(R.id.btn_restart_service).setOnClickListener {
+            // 延迟一拍再执行，让按钮松开的回弹动画先播出来
+            it.postDelayed({
+                stopService(Intent(this, CastReceiverService::class.java))
+                startCastService()
+                Toast.makeText(this, R.string.restart_cast_service_done, Toast.LENGTH_SHORT).show()
+            }, 200)
+        }
         findViewById<Button>(R.id.btn_settings).setOnClickListener {
             // 延迟一拍再跳转，让按钮松开的回弹动画先播出来
             it.postDelayed({

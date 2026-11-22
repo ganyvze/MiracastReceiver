@@ -44,9 +44,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerControlView
 import androidx.media3.ui.PlayerView
@@ -68,7 +71,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.io.ByteArrayOutputStream
 import java.net.URL
+import java.util.TreeMap
+import kotlin.math.abs
 
 /**
  * 投屏播放页面
@@ -130,11 +136,33 @@ class PlayerActivity : AppCompatActivity() {
         private const val PREVIEW_BOX_MIN_HEIGHT_DP = 96
         private const val PREVIEW_BOX_MAX_HEIGHT_DP = 150
 
-        /** 预览帧缓存数量（当前帧 + 预取帧），超出后回收最旧的位图 */
-        private const val PREVIEW_FRAME_CACHE_SIZE = 4
+        /** 缩略图预加载第一轮：进度条上每 10 秒一张 */
+        private const val THUMBNAIL_PRIMARY_STEP_MS = 10_000L
 
-        /** 连续按键时两次取帧的最小间隔，避免高频重复事件反复取消/新建解码任务 */
-        private const val PREVIEW_FRAME_THROTTLE_MS = 250L
+        /** 第二轮补点：5、15、25… 秒（10 的整数倍已在第一轮加载） */
+        private const val THUMBNAIL_SECONDARY_OFFSET_MS = 5_000L
+        private const val THUMBNAIL_SECONDARY_STEP_MS = 10_000L
+
+        /** 第三轮补点：每 2 秒一张（已加载的位置自动跳过） */
+        private const val THUMBNAIL_FINE_STEP_MS = 2_000L
+
+        /** 第四轮补点：每 1 秒一张（已加载的位置自动跳过） */
+        private const val THUMBNAIL_DENSE_STEP_MS = 1_000L
+
+        /** 预览位置与已有缩略图的最大匹配距离，超出则不显示预览 */
+        private const val THUMBNAIL_MATCH_WINDOW_MS = 10_000L
+
+        /** 相邻两张缩略图之间的间隔，避免预加载占满播放带宽 */
+        private const val THUMBNAIL_PRELOAD_INTERVAL_MS = 150L
+
+        /** 带宽估计低于此值时放慢预加载 */
+        private const val THUMBNAIL_MIN_BANDWIDTH_BPS = 800_000L
+
+        /** 连续取帧失败达到该次数后停止预加载（片源不支持或网络异常） */
+        private const val THUMBNAIL_MAX_CONSECUTIVE_FAILURES = 3
+
+        /** 缩略图以 JPEG 字节缓存，避免整段视频的位图占用大量内存 */
+        private const val THUMBNAIL_JPEG_QUALITY = 70
 
         /** 加载圆圈下方的速度刷新间隔 */
         private const val LOADING_SPEED_INTERVAL_MS = 500L
@@ -233,19 +261,19 @@ class PlayerActivity : AppCompatActivity() {
     // 预览进度模式：按方向键只移动进度条和预览框，播放器继续从原位置播放；
     // 按 OK 或 1 秒无按键后才真正跳到所选位置。
     private var previewPositionMs: Long? = null
-    private var previewStepMs = 0L
     private var previewIdleJob: Job? = null
-    private var previewFrameJob: Job? = null
-    private var previewPrefetchJob: Job? = null
-    private var previewFrameThrottleJob: Job? = null
-    private var previewFrameThrottleAt = 0L
-    private var previewFramePendingMs = -1L
-    private var previewFrameSeq = 0
+    private var previewDecodeJob: Job? = null
+    private var previewDecodeSeq = 0
+    private var previewDecodedAt = -1L
+    private var previewDecodedBitmap: Bitmap? = null
     private var isSeekKeyDown = false
     private lateinit var previewFrameBox: FrameLayout
     private lateinit var previewFrameImage: ImageView
-    private var previewShownBitmap: Bitmap? = null
-    private val previewFrameCache = LinkedHashMap<Long, Bitmap>(PREVIEW_FRAME_CACHE_SIZE, 0.75f, true)
+
+    // 缩略图按时间点缓存为 JPEG 字节：先 10 秒一张，全部完成后补 5、15、25… 秒
+    private val thumbnailCache = TreeMap<Long, ByteArray>()
+    private var thumbnailPreloadJob: Job? = null
+    private var thumbnailCompletedFor: String? = null
 
     private var isDialogShowing = false
     private var okLongPressJob: Job? = null
@@ -446,9 +474,19 @@ class PlayerActivity : AppCompatActivity() {
             }
             .build()
 
+        // 浏览器投屏常给出 http 地址，CDN 会 301/302 跳到 https。ExoPlayer 的
+        // DefaultHttpDataSource 默认禁止跨协议重定向，会把 301 直接当成播放错误
+        // （上层只显示 “Source error”），因此这里显式允许。
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            DefaultDataSource.Factory(this, httpDataSourceFactory)
+        )
+
         player = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector!!)
             .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
                 addListener(object : Player.Listener {
@@ -470,6 +508,7 @@ class PlayerActivity : AppCompatActivity() {
                                 tvStatus.text = getString(R.string.playing)
                                 adaptOrientationToVideo()
                                 startProgressUpdates()
+                                maybeStartThumbnailPreload()
                             }
                             Player.STATE_ENDED -> {
                                 Timber.d("Player state: ENDED")
@@ -478,6 +517,15 @@ class PlayerActivity : AppCompatActivity() {
                                 playNextOrFinish()
                             }
                         }
+                    }
+
+                    override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                        val uri = mediaItem?.localConfiguration?.uri?.toString() ?: return
+                        if (uri != mediaUri) {
+                            mediaUri = uri
+                            resetThumbnailCache()
+                        }
+                        if (playbackState == Player.STATE_READY) maybeStartThumbnailPreload()
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -514,7 +562,7 @@ class PlayerActivity : AppCompatActivity() {
                         reportCastState("IDLE")
                         Timber.e(error, "Player error")
                         updateBufferingState(false)
-                        showPlaybackError(error.message)
+                        showPlaybackError(describePlaybackError(error))
                         tvError.visibility = View.VISIBLE
                     }
                 })
@@ -586,12 +634,12 @@ class PlayerActivity : AppCompatActivity() {
             (configuredValue * 1000).toLong()
         }
         if (baseStep <= 0) return
-        previewStepMs = baseStep * multiplier
-        val target = (base + if (forward) previewStepMs else -previewStepMs).coerceIn(0L, duration)
+        val step = baseStep * multiplier
+        val target = (base + if (forward) step else -step).coerceIn(0L, duration)
         previewPositionMs = target
         renderPreviewPosition()
         schedulePreviewCommit()
-        schedulePreviewFrame(target)
+        showNearestPreviewThumbnail(target)
     }
 
     /** 只有可 seek 的点播内容才启用预览进度；镜像/直播流既不跳转也不弹任何提示。 */
@@ -628,32 +676,21 @@ class PlayerActivity : AppCompatActivity() {
         previewPositionMs = null
         previewIdleJob?.cancel()
         previewIdleJob = null
-        previewFrameThrottleJob?.cancel()
-        previewFrameThrottleJob = null
-        previewFramePendingMs = -1L
         player?.seekTo(target)
         hidePreviewFrameBox()
-        clearPreviewFrameCache()
         reportPlaybackPosition()
     }
 
-    /** 放弃预览（切源/退出投屏/退到后台）：不跳转，清掉所有取帧资源。 */
+    /** 放弃预览（切源/退出投屏/退到后台）：不跳转；已预加载的缩略图保留复用。 */
     private fun cancelPreviewSeek() {
         isSeekKeyDown = false
         previewPositionMs = null
-        previewStepMs = 0L
-        previewFramePendingMs = -1L
         previewIdleJob?.cancel()
         previewIdleJob = null
-        previewFrameJob?.cancel()
-        previewFrameJob = null
-        previewPrefetchJob?.cancel()
-        previewPrefetchJob = null
-        previewFrameThrottleJob?.cancel()
-        previewFrameThrottleJob = null
-        previewFrameSeq++
+        previewDecodeJob?.cancel()
+        previewDecodeJob = null
+        previewDecodeSeq++
         hidePreviewFrameBox()
-        clearPreviewFrameCache()
     }
 
     /** 松开方向键：如果预览模式还在，从此刻开始 1 秒后自动完成跳转。 */
@@ -684,7 +721,7 @@ class PlayerActivity : AppCompatActivity() {
         previewFrameBox.y = (barLocation[1] - rootLocation[1] - boxHeight - margin).toFloat()
     }
 
-    private fun updatePreviewBoxSize() {
+    private fun previewBoxSizePx(): Pair<Int, Int> {
         val size = player?.videoSize
         val aspect = if (size != null && size.width > 0 && size.height > 0) {
             size.width.toFloat() / size.height.toFloat()
@@ -694,6 +731,11 @@ class PlayerActivity : AppCompatActivity() {
         val width = dp(PREVIEW_BOX_WIDTH_DP)
         val height = (width / aspect).toInt()
             .coerceIn(dp(PREVIEW_BOX_MIN_HEIGHT_DP), dp(PREVIEW_BOX_MAX_HEIGHT_DP))
+        return width to height
+    }
+
+    private fun updatePreviewBoxSize() {
+        val (width, height) = previewBoxSizePx()
         val params = previewFrameBox.layoutParams
         if (params.width != width || params.height != height) {
             params.width = width
@@ -705,54 +747,120 @@ class PlayerActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     /**
-     * 连续按键（尤其是长按的重复事件）时对取帧做节流：最多每
-     * [PREVIEW_FRAME_THROTTLE_MS] 取一次，期间只记住最后落点，窗口结束后再取那一帧。
-     * 否则每次重复事件都取消/新建解码任务，会拖慢进度条并堆积内存。
+     * 自动预加载进度条缩略图：按 10 秒、5 秒、2 秒、1 秒四轮依次加密，
+     * 每轮全部完成后才开始下一轮。播放缓冲时暂停，带宽偏低时放慢，避免影响正片播放。
      */
-    private fun schedulePreviewFrame(positionMs: Long) {
-        val now = SystemClock.uptimeMillis()
-        val elapsed = now - previewFrameThrottleAt
-        if (elapsed >= PREVIEW_FRAME_THROTTLE_MS) {
-            previewFrameThrottleAt = now
-            requestPreviewFrame(positionMs)
-            return
-        }
-        previewFramePendingMs = positionMs
-        if (previewFrameThrottleJob?.isActive == true) return
-        previewFrameThrottleJob = lifecycleScope.launch {
-            delay(PREVIEW_FRAME_THROTTLE_MS - elapsed)
-            val pending = previewFramePendingMs
-            previewFramePendingMs = -1L
-            previewFrameThrottleAt = SystemClock.uptimeMillis()
-            if (pending >= 0 && previewPositionMs != null) requestPreviewFrame(pending)
+    private fun maybeStartThumbnailPreload() {
+        val currentPlayer = player ?: return
+        if (!isPlayerVisible) return
+        if (thumbnailPreloadJob?.isActive == true) return
+        if (isMirrorSession() || isCurrentImage()) return
+        if (currentPlayer.currentMediaItem == null) return
+        if (currentPlayer.playbackState != Player.STATE_READY) return
+        val uri = mediaUri ?: return
+        val duration = currentPlayer.duration.takeIf { it > 0 } ?: return
+        if (!currentPlayer.isCurrentMediaItemSeekable) return
+        if (!canExtractPreviewFrame(uri)) return
+
+        val cacheKey = "$uri@$duration"
+        if (thumbnailCompletedFor == cacheKey) return
+
+        thumbnailPreloadJob = lifecycleScope.launch {
+            var consecutiveFailures = 0
+            var aborted = false
+            // 四轮由疏到密逐轮执行：10 秒 → 5 秒 → 2 秒 → 1 秒，已加载的位置自动跳过
+            val passes = listOf(
+                generateSequence(THUMBNAIL_PRIMARY_STEP_MS) { it + THUMBNAIL_PRIMARY_STEP_MS },
+                generateSequence(THUMBNAIL_SECONDARY_OFFSET_MS) { it + THUMBNAIL_SECONDARY_STEP_MS },
+                generateSequence(THUMBNAIL_FINE_STEP_MS) { it + THUMBNAIL_FINE_STEP_MS },
+                generateSequence(THUMBNAIL_DENSE_STEP_MS) { it + THUMBNAIL_DENSE_STEP_MS }
+            )
+            for ((passIndex, positions) in passes.withIndex()) {
+                for (position in positions.takeWhile { it < duration }) {
+                    if (!isActive) return@launch
+                    if (thumbnailCache.containsKey(position)) continue
+
+                    // 播放缓冲时先暂停预加载，把带宽让给正片
+                    while (isActive && player?.playbackState == Player.STATE_BUFFERING) delay(500)
+                    if (!isActive) return@launch
+                    // 带宽估计偏低时进一步放慢预加载节奏
+                    if (bandwidthEstimateBps in 1 until THUMBNAIL_MIN_BANDWIDTH_BPS) delay(1_000)
+
+                    val (width, height) = previewBoxSizePx()
+                    val bytes = withContext(Dispatchers.IO) {
+                        extractThumbnailBytes(uri, position, width, height)
+                    }
+                    if (!isActive) return@launch
+                    if (bytes != null) {
+                        consecutiveFailures = 0
+                        thumbnailCache[position] = bytes
+                        // 预览框正开着时，用新到的缩略图刷新“最近一张”
+                        previewPositionMs?.let { showNearestPreviewThumbnail(it) }
+                    } else {
+                        consecutiveFailures++
+                        if (consecutiveFailures >= THUMBNAIL_MAX_CONSECUTIVE_FAILURES) {
+                            Timber.w("Thumbnail preload aborted after %d consecutive failures", consecutiveFailures)
+                            aborted = true
+                            break
+                        }
+                    }
+                    delay(THUMBNAIL_PRELOAD_INTERVAL_MS)
+                }
+                if (aborted || !isActive) break
+                Timber.i("Thumbnail preload pass %d complete", passIndex + 1)
+            }
+            if (!aborted && isActive) {
+                thumbnailCompletedFor = cacheKey
+                Timber.i("Thumbnail preload complete: %d thumbnails", thumbnailCache.size)
+            }
         }
     }
 
+    /** 退到后台时暂停预加载；已加载的缩略图保留，回到前台后从缺口继续。 */
+    private fun pauseThumbnailPreload() {
+        thumbnailPreloadJob?.cancel()
+        thumbnailPreloadJob = null
+    }
+
+    /** 切换媒体/退出播放时清空缩略图与解码状态。 */
+    private fun resetThumbnailCache() {
+        pauseThumbnailPreload()
+        previewDecodeJob?.cancel()
+        previewDecodeJob = null
+        previewDecodeSeq++
+        previewDecodedAt = -1L
+        previewDecodedBitmap = null
+        thumbnailCache.clear()
+        thumbnailCompletedFor = null
+    }
+
     /**
-     * 取目标位置那一帧。命中预取缓存就直接显示，否则后台解码后显示并继续预取。
-     * 取不到帧时只把预览框藏起来，不弹任何提示。
+     * 在已加载的缩略图中找离 [positionMs] 最近的一张：超出 ±10 秒就隐藏预览框，
+     * 不再现场取帧。
      */
-    private fun requestPreviewFrame(positionMs: Long) {
+    private fun showNearestPreviewThumbnail(positionMs: Long) {
         if (previewPositionMs == null) return
-        val uri = mediaUri ?: run { hidePreviewFrameBox(); return }
-        if (!canExtractPreviewFrame(uri)) {
+        val entry = findNearestThumbnail(positionMs)
+        if (entry == null) {
+            previewDecodeJob?.cancel()
+            previewDecodeJob = null
+            previewDecodeSeq++
             hidePreviewFrameBox()
             return
         }
-        previewFrameJob?.cancel()
-        previewPrefetchJob?.cancel()
-        previewFrameCache[positionMs]?.let { cached ->
+        val cached = previewDecodedBitmap
+        if (entry.key == previewDecodedAt && cached != null) {
             showPreviewFrame(cached)
-            prefetchPreviewFrames(positionMs)
             return
         }
-        previewFrameSeq++
-        val seq = previewFrameSeq
-        previewFrameJob = lifecycleScope.launch {
+        previewDecodeJob?.cancel()
+        val seq = ++previewDecodeSeq
+        val bytes = entry.value
+        previewDecodeJob = lifecycleScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
-                runCatching { loadPreviewFrame(uri, positionMs) }.getOrNull()
+                runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
             }
-            if (!isActive || seq != previewFrameSeq || previewPositionMs == null) {
+            if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) {
                 bitmap?.recycle()
                 return@launch
             }
@@ -760,10 +868,20 @@ class PlayerActivity : AppCompatActivity() {
                 hidePreviewFrameBox()
                 return@launch
             }
-            cachePreviewFrame(positionMs, bitmap)
+            val old = previewDecodedBitmap
+            previewDecodedAt = entry.key
+            previewDecodedBitmap = bitmap
             showPreviewFrame(bitmap)
-            prefetchPreviewFrames(positionMs)
+            if (old != null && old !== bitmap) old.recycle()
         }
+    }
+
+    private fun findNearestThumbnail(positionMs: Long): Map.Entry<Long, ByteArray>? {
+        val floor = thumbnailCache.floorEntry(positionMs)
+        val ceiling = thumbnailCache.ceilingEntry(positionMs)
+        return listOfNotNull(floor, ceiling)
+            .minByOrNull { abs(it.key - positionMs) }
+            ?.takeIf { abs(it.key - positionMs) <= THUMBNAIL_MATCH_WINDOW_MS }
     }
 
     /** HLS 等取不到单帧的容器不做预览，避免出现一个无意义的空框。 */
@@ -773,11 +891,27 @@ class PlayerActivity : AppCompatActivity() {
                 uri.startsWith("content://") || uri.startsWith("file://"))
 
     /**
-     * 后台解码关键帧。每次取帧都在 IO 线程里独立创建并释放 retriever，不和其它
-     * 协程共享句柄，避免连续按键时互相踩到已释放的资源。API 27+ 直接解成预览框
-     * 大小，避免为一个小窗分配整帧大图（4K 片源单帧就有数十 MB）。
+     * 后台解码关键帧并压缩成 JPEG 字节。每次取帧都在 IO 线程里独立创建并释放 retriever，
+     * 不和其它协程共享句柄，避免连续取帧时互相踩到已释放的资源。
      */
-    private fun loadPreviewFrame(uri: String, positionMs: Long): Bitmap? {
+    private fun extractThumbnailBytes(uri: String, positionMs: Long, width: Int, height: Int): ByteArray? {
+        val bitmap = loadPreviewFrame(uri, positionMs, width, height) ?: return null
+        return try {
+            ByteArrayOutputStream().use { out ->
+                if (bitmap.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY, out)) {
+                    out.toByteArray()
+                } else null
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * 后台解码关键帧。API 27+ 直接解成缩略图大小，避免为一个小窗分配整帧大图
+     * （4K 片源单帧就有数十 MB）。
+     */
+    private fun loadPreviewFrame(uri: String, positionMs: Long, width: Int, height: Int): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
             if (uri.startsWith("http://") || uri.startsWith("https://")) {
@@ -787,12 +921,11 @@ class PlayerActivity : AppCompatActivity() {
             }
             val timeUs = positionMs * 1000
             if (Build.VERSION.SDK_INT >= 27) {
-                val params = previewFrameBox.layoutParams
                 retriever.getScaledFrameAtTime(
                     timeUs,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    params.width.coerceAtLeast(1),
-                    params.height.coerceAtLeast(1)
+                    width.coerceAtLeast(1),
+                    height.coerceAtLeast(1)
                 )
             } else {
                 retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -806,7 +939,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun showPreviewFrame(bitmap: Bitmap) {
-        previewShownBitmap = bitmap
         previewFrameImage.setImageBitmap(bitmap)
         previewFrameBox.visibility = View.VISIBLE
         previewPositionMs?.let { positionPreviewFrameBox(it) }
@@ -815,55 +947,6 @@ class PlayerActivity : AppCompatActivity() {
     private fun hidePreviewFrameBox() {
         previewFrameBox.visibility = View.GONE
         previewFrameImage.setImageDrawable(null)
-        previewShownBitmap = null
-    }
-
-    /**
-     * 预取下一次按键最可能落到的两个位置（继续同向一步、反向一步），让连续按键时
-     * 预览框可以立即切换。缓存只保留最近几帧，被淘汰的位图及时回收。
-     */
-    private fun prefetchPreviewFrames(fromMs: Long) {
-        val uri = mediaUri ?: return
-        val duration = player?.duration?.takeIf { it > 0 } ?: return
-        val step = previewStepMs
-        if (step <= 0 || !canExtractPreviewFrame(uri)) return
-        val targets = listOf(fromMs + step, fromMs - step)
-            .map { it.coerceIn(0L, duration) }
-            .filter { it != fromMs && !previewFrameCache.containsKey(it) }
-            .distinct()
-        if (targets.isEmpty()) return
-        previewPrefetchJob?.cancel()
-        previewPrefetchJob = lifecycleScope.launch {
-            targets.forEach { target ->
-                if (!isActive || previewPositionMs == null) return@launch
-                val bitmap = withContext(Dispatchers.IO) {
-                    runCatching { loadPreviewFrame(uri, target) }.getOrNull()
-                } ?: return@forEach
-                if (!isActive || previewPositionMs == null) {
-                    bitmap.recycle()
-                    return@launch
-                }
-                cachePreviewFrame(target, bitmap)
-            }
-        }
-    }
-
-    private fun cachePreviewFrame(positionMs: Long, bitmap: Bitmap) {
-        synchronized(previewFrameCache) {
-            previewFrameCache[positionMs] = bitmap
-            while (previewFrameCache.size > PREVIEW_FRAME_CACHE_SIZE) {
-                val oldest = previewFrameCache.keys.firstOrNull() ?: break
-                val removed = previewFrameCache.remove(oldest)
-                if (removed != null && removed !== previewShownBitmap) removed.recycle()
-            }
-        }
-    }
-
-    private fun clearPreviewFrameCache() {
-        synchronized(previewFrameCache) {
-            previewFrameCache.values.forEach { if (it !== previewShownBitmap) it.recycle() }
-            previewFrameCache.clear()
-        }
     }
 
     private fun formatTimeMs(ms: Long): String {
@@ -1041,8 +1124,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        // 换源/换会话时先丢掉上一个内容的预览状态与位图
+        // 换源/换会话时先丢掉上一个内容的预览状态、缩略图与预加载任务
         cancelPreviewSeek()
+        resetThumbnailCache()
         findViewById<SubtitleView>(R.id.airplay_subtitles).apply {
             setCues(emptyList())
             visibility = View.GONE
@@ -1274,6 +1358,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun playMedia(uri: String) {
         Timber.i("Playing media: $uri")
+        resetThumbnailCache()
         isMiracastSession = false
         isAirPlayMirrorSession = false
         screenOnSessionActive = true
@@ -1326,6 +1411,15 @@ class PlayerActivity : AppCompatActivity() {
     private fun showPlaybackError(message: String?) {
         tvStatus.text = getString(R.string.status_playback_error)
         tvError.text = getString(R.string.error_playback_detail, message ?: getString(R.string.error_unknown))
+    }
+
+    /** “Source error” 这类顶层文案不包含原因，展示错误码与最底层异常信息便于定位。 */
+    private fun describePlaybackError(error: PlaybackException): String {
+        val causeMessage = generateSequence(error.cause) { it.cause }
+            .mapNotNull { it.message }
+            .firstOrNull { it.isNotBlank() }
+        return if (causeMessage.isNullOrBlank()) error.errorCodeName
+        else "${error.errorCodeName}: $causeMessage"
     }
 
     private fun createMediaItem(uri: String): MediaItem {
@@ -1949,6 +2043,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (isStreamInfoVisible) showStreamInfo()
         updateScreenOn()
+        maybeStartThumbnailPreload()
     }
 
     override fun onStop() {
@@ -1964,6 +2059,7 @@ class PlayerActivity : AppCompatActivity() {
         // 保留 isStreamInfoVisible，回到前台时自动恢复刷新
         streamInfoJob?.cancel()
         streamInfoJob = null
+        pauseThumbnailPreload()
         reportPlaybackPosition()
     }
 
@@ -1982,6 +2078,7 @@ class PlayerActivity : AppCompatActivity() {
         screenOnSessionActive = false
         finishSeekRepeatAcceleration()
         cancelPreviewSeek()
+        resetThumbnailCache()
         stopImageSlideShow()
         stopProgressUpdates()
         mirrorAspectJob?.cancel()
@@ -2070,6 +2167,7 @@ class PlayerActivity : AppCompatActivity() {
         seekAccelJob?.cancel()
         seekAccelJob = null
         cancelPreviewSeek()
+        resetThumbnailCache()
         super.onDestroy()
         try {
             unregisterReceiver(controlReceiver)

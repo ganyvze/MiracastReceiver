@@ -105,10 +105,21 @@
             tools:text="设备 IP: 192.168.1.100" />
 
         <Button
-            android:id="@+id/btn_settings"
+            android:id="@+id/btn_restart_service"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="28dp"
+            android:background="@drawable/bg_setting_item"
+            android:stateListAnimator="@animator/btn_press_scale"
+            android:text="@string/restart_cast_service"
+            android:textColor="@color/text_primary"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/btn_settings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
             android:background="@drawable/bg_setting_item"
             android:stateListAnimator="@animator/btn_press_scale"
             android:text="@string/settings"
