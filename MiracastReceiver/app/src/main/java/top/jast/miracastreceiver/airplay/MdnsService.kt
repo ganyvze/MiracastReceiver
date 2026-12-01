@@ -68,6 +68,9 @@ class MdnsService(
     @Volatile
     private var isStarted = false
 
+    // 光猫/路由器丢弃无线客户端间 mDNS 组播时的单播兜底
+    private var unicastBridge: MdnsUnicastBridge? = null
+
     // The name we requested to register — compared against the actual registered name
     // in onServiceRegistered to detect mDNS collision auto-renaming.
     @Volatile
@@ -98,6 +101,7 @@ class MdnsService(
 
         registerAirPlayService(effectiveName)
         registerRaopService(effectiveName)
+        unicastBridge = MdnsUnicastBridge(context).also { it.start() }
     }
 
     /**
@@ -110,6 +114,8 @@ class MdnsService(
      */
     fun stop() {
         Logger.i("Stopping mDNS advertising")
+        unicastBridge?.stop()
+        unicastBridge = null
         try {
             airPlayListener?.let { nsdManager.unregisterService(it) }
             raopListener?.let { nsdManager.unregisterService(it) }
