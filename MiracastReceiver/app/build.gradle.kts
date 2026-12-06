@@ -47,6 +47,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // 允许与已安装的 release 包共存（release 签名不可用，不能覆盖安装）
+            applicationIdSuffix = ".dbg"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

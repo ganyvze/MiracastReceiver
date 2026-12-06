@@ -125,4 +125,5 @@
     <string name="castplus_exit">Остановить трансляцию</string>
     <string name="receiver_default_name">Телевизор в гостиной</string>
     <string name="subtitles_follow_sender">Выберите субтитры на передающем устройстве.</string>
+    <string name="resume_last_cast">Продолжить последнюю трансляцию</string>
 </resources>

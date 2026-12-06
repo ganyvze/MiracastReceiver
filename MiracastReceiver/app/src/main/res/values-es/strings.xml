@@ -125,4 +125,5 @@
     <string name="castplus_exit">Detener transmisión</string>
     <string name="receiver_default_name">TV del salón</string>
     <string name="subtitles_follow_sender">Selecciona los subtítulos en el dispositivo emisor.</string>
+    <string name="resume_last_cast">Continuar la última proyección</string>
 </resources>

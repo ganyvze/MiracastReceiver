@@ -1,5 +1,6 @@
 ﻿package top.jast.miracastreceiver.airplay.handshake
 
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,7 @@ class AirPlayNtpClient(
         socket.soTimeout = RECV_TIMEOUT_MS
         scope.launch(Dispatchers.IO) { loop() }
         Logger.i("NTP client → [$remoteAddress]:$remoteTimingPort, local timing port $localPort")
+        ApLat.mark("NTP_START", "remote=$remoteAddress:$remoteTimingPort local=$localPort")
     }
 
     fun stop() {
@@ -54,20 +56,27 @@ class AirPlayNtpClient(
         val response = ByteArray(128)
         var first = true
         var rxCount = 0
+        var txCount = 0
         while (running) {
             try {
                 putNtpTimestamp(request, 24, System.currentTimeMillis())
                 socket.send(DatagramPacket(request, request.size, remoteAddress, remoteTimingPort))
+                txCount++
+                if (txCount <= 4) ApLat.mark("NTP_TX", "#$txCount -> $remoteAddress:$remoteTimingPort")
                 if (first) { Logger.i("NTP: first timing request sent to macOS"); first = false }
                 try {
                     val rx = DatagramPacket(response, response.size)
                     socket.receive(rx)
                     if (rxCount < 4) {
+                        ApLat.mark("NTP_RX", "#${rxCount + 1} len=${rx.length}")
                         Logger.i("NTP RX[$rxCount] ${rx.length}B type=0x${(response[1].toInt() and 0xFF).toString(16)}: " +
                             (0 until minOf(rx.length, 32)).joinToString(" ") { "%02x".format(response[it]) })
                         rxCount++
                     }
-                } catch (_: Exception) { /* SO_RCVTIMEO — fine, retry next tick */ }
+                } catch (_: Exception) {
+                    /* SO_RCVTIMEO — fine, retry next tick */
+                    if (txCount <= 2) ApLat.mark("NTP_TIMEOUT", "#$txCount")
+                }
             } catch (e: Exception) {
                 if (running) Logger.e("NTP client send error", e)
             }

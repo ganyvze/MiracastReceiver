@@ -3,6 +3,7 @@
 import android.view.Surface
 import top.jast.miracastreceiver.airplay.StreamStats
 import top.jast.miracastreceiver.airplay.VideoDecoder
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,7 +45,12 @@ class MirrorStreamServer(
     private class Frame(val annexB: ByteArray) : Item()
 
     private val cipher = MirrorCrypto.streamCipher(aesKey, ecdhSecret, streamConnectionId)
-    private val serverSocket = ServerSocket(0)            // OS-assigned free port
+    // OS-assigned free port. Set the receive window before the sender connects: a burst of 4K
+    // frames would otherwise shrink the TCP window while the reader decrypts/enqueues, and the
+    // sender reads a shrinking window as congestion and drops its encoder bitrate.
+    private val serverSocket = ServerSocket(0).apply {
+        runCatching { receiveBufferSize = SOCKET_RCVBUF_BYTES }
+    }
     private val queue = ArrayBlockingQueue<Item>(QUEUE_CAPACITY)
     private val decoderStopped = CountDownLatch(1)
 
@@ -70,6 +76,7 @@ class MirrorStreamServer(
     // Set by the reader thread when a frame is dropped under load; the decoder thread then skips
     // frames until the next keyframe (IDR) so it never decodes a reference-broken, corrupt stream.
     @Volatile private var awaitingKeyframe = false
+    private var loggedWaitIdr = false
     // 从最近一个关键帧（IDR）开始的所有帧。解码器不得不重建时（Surface 换了且不支持原地切换、
     // 切后台回来）立刻把这一组重新喂一遍就能出画面，不用干等下一个 IDR —— 镜像画面静止时
     // iPhone 可能很久才发一次关键帧，期间会一直黑屏。只在解码线程里读写。
@@ -96,6 +103,8 @@ class MirrorStreamServer(
     }
 
     fun stop() {
+        val stoppedAt = android.os.SystemClock.elapsedRealtime()
+        ApLat.mark("MIRROR_STOP", "begin")
         running = false
         runCatching { client?.close() }
         runCatching { serverSocket.close() }
@@ -105,6 +114,7 @@ class MirrorStreamServer(
             Logger.w("Mirror decoder release timed out")
         }
         Logger.i("MirrorStreamServer stopped")
+        ApLat.mark("MIRROR_STOP", "end ${android.os.SystemClock.elapsedRealtime() - stoppedAt}ms")
     }
 
     /**
@@ -138,9 +148,16 @@ class MirrorStreamServer(
     // ─── Network reader thread: read + decrypt (ordered), enqueue, never block on decode ──────
     private fun runReader() {
         try {
-            Logger.i("MirrorStreamServer listening on data port $dataPort")
+            Logger.i("MirrorStreamServer listening on data port $dataPort " +
+                "(rcvbuf=${runCatching { serverSocket.receiveBufferSize }.getOrDefault(-1)})")
             val socket = serverSocket.accept().also { client = it }
-            Logger.i("Mirror data connection from ${socket.inetAddress.hostAddress}")
+            ApLat.mark("DATA_ACCEPT", "remote=${socket.inetAddress.hostAddress} port=$dataPort")
+            runCatching {
+                socket.tcpNoDelay = true
+                socket.receiveBufferSize = SOCKET_RCVBUF_BYTES
+            }
+            Logger.i("Mirror data connection from ${socket.inetAddress.hostAddress} " +
+                "(rcvbuf=${runCatching { socket.receiveBufferSize }.getOrDefault(-1)})")
             val input = socket.getInputStream()
             val header = ByteArray(128)
             while (running && !socket.isClosed) {
@@ -297,14 +314,19 @@ class MirrorStreamServer(
         if (!surface.isValid) return
         val mime = if (lastVps != null) "video/hevc" else "video/avc"
         val candidate = VideoDecoder(surface)
+        ApLat.mark("CODEC_INIT_BEGIN", "mime=$mime ${configWidth}x${configHeight}")
         try {
-            candidate.initialize(sps, pps, configWidth, configHeight, mime, lastVps)
+            candidate.initialize(sps, pps, configWidth, configHeight, mime, lastVps,
+                enforceSdrBt709 = true)
             decoder = candidate
+            ApLat.mark("DECODER_READY", "mime=$mime ${configWidth}x${configHeight}")
         } catch (e: Exception) {
             candidate.release()
+            ApLat.mark("DECODER_FAIL", "mime=$mime ${e.message}")
             throw e
         }
         awaitingKeyframe = true                                // a fresh decoder must start at an IDR
+        loggedWaitIdr = false
         StreamStats.videoRes = "${configWidth}x${configHeight}"
         Logger.i("Mirror decoder (re)built for surface (sps=${sps.size}B pps=${pps.size}B)")
     }
@@ -343,12 +365,28 @@ class MirrorStreamServer(
         if (awaitingKeyframe) {
             // After a dropped frame the stream is reference-broken; skip until the next IDR so we
             // don't feed the decoder predicted frames with missing references (which smear/blocky).
-            if (!isKeyframe(annexB)) return
+            if (!isKeyframe(annexB)) {
+                if (!loggedWaitIdr) {
+                    loggedWaitIdr = true
+                    ApLat.mark("WAIT_IDR", "skipping non-keyframe")
+                }
+                return
+            }
             awaitingKeyframe = false
             Logger.i("Mirror: resynced on keyframe after a dropped frame")
         }
-        if (framePtsUs == 0L) Logger.i("Mirror: first video frame fed to decoder (${annexB.size}B)")
-        d.decodeNalUnit(annexB, framePtsUs)
+        if (framePtsUs == 0L) {
+            ApLat.mark("FIRST_FRAME_FED", "size=${annexB.size}")
+            Logger.i("Mirror: first video frame fed to decoder (${annexB.size}B)")
+        }
+        if (!d.decodeNalUnit(annexB, framePtsUs)) {
+            // The decoder had no input buffer (or errored): this access unit was lost, so every
+            // predicted frame after it references a missing picture. Resync at the next IDR.
+            awaitingKeyframe = true
+            gopCacheBroken = true
+            Logger.w("Mirror: decoder dropped a frame — resyncing at next keyframe")
+            return
+        }
         framePtsUs += FRAME_INTERVAL_US
     }
 
@@ -377,12 +415,20 @@ class MirrorStreamServer(
     private fun replayGopCache(): Boolean {
         val d = decoder ?: return false
         if (!gopCacheValid || gopCache.isEmpty()) return false
+        var replayed = 0
         for (frame in gopCache) {
-            d.decodeNalUnit(frame, framePtsUs)
+            if (!d.decodeNalUnit(frame, framePtsUs)) {
+                awaitingKeyframe = true
+                gopCacheBroken = true
+                break
+            }
             framePtsUs += FRAME_INTERVAL_US
+            replayed++
         }
-        awaitingKeyframe = false
-        Logger.i("Mirror: replayed ${gopCache.size} cached frames (${gopCacheBytes / 1024}KB) — no wait for next IDR")
+        if (replayed == gopCache.size) awaitingKeyframe = false
+        Logger.i("Mirror: replayed $replayed/${gopCache.size} cached frames " +
+            "(${gopCacheBytes / 1024}KB)" +
+            if (replayed == gopCache.size) " — no wait for next IDR" else " — decoder busy, waiting for IDR")
         return true
     }
 
@@ -416,6 +462,8 @@ class MirrorStreamServer(
         private const val GOP_CACHE_MAX_BYTES = 24 * 1024 * 1024
         private const val SUSPEND_TIMEOUT_MS = 2000L
         private const val DECODER_RETRY_MS = 500L
+        /** Kernel TCP receive window requested for the mirror data connection (2 MB). */
+        private const val SOCKET_RCVBUF_BYTES = 2 * 1024 * 1024
     }
 }
 

@@ -53,6 +53,9 @@ object InfoResponder {
             "displays" to listOf(
                 mapOf(
                     "uuid" to "e0ff8a27-6738-3d56-8a16-cc53aacee925",
+                    // 0 = physical size unknown (same as a real Apple TV). The sender derives the
+                    // aspect ratio from widthPixels/heightPixels, so an invented mm size would only
+                    // make its DPI calculation disagree with the panel.
                     "widthPhysical" to 0L,
                     "heightPhysical" to 0L,
                     "width" to width.toLong(),

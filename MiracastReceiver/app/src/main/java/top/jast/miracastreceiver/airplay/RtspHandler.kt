@@ -5,6 +5,7 @@ import top.jast.miracastreceiver.airplay.handshake.InfoResponder
 import top.jast.miracastreceiver.airplay.handshake.PairingKeys
 import top.jast.miracastreceiver.airplay.handshake.PairingSession
 import top.jast.miracastreceiver.airplay.handshake.PlistCodec
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -221,7 +222,10 @@ open class RtspHandler(
 
             while (running && scope.isActive) {
                 val clientSocket = serverSocket!!.accept()
+                // RTSP replies are tiny control packets; Nagle would add up to 40 ms per verb.
+                runCatching { clientSocket.tcpNoDelay = true }
                 Logger.i("New client connected: ${clientSocket.inetAddress.hostAddress}")
+                ApLat.mark("TCP_ACCEPT", "remote=${clientSocket.inetAddress.hostAddress} active=${activeClient != null}")
 
                 if (activeClient != null) {
                     // A session is already live on another connection. iOS opens EXTRA connections
@@ -263,6 +267,7 @@ open class RtspHandler(
         try {
             while (running && !socket.isClosed) {
                 val request = requestReader.read(inputStream) ?: break
+                ApLat.mark("REQ", "${request.method} ${request.uri} cseq=${request.headers["CSeq"]} body=${request.bodyBytes.size}")
                 if (request.isReverseRequest()) { reverseRequest = request; break }
                 currentCSeq = request.headers["CSeq"]?.toIntOrNull() ?: 0
                 val response = routeRequest(request)
@@ -298,6 +303,7 @@ open class RtspHandler(
             if (reverseRequest != null) {
                 // Not a session — just free the primary slot; nothing to tear down.
                 activeClient = null
+                ApLat.mark("ACTIVE_CLEARED", "reverse channel")
             } else {
                 try {
                     Logger.i("Client disconnected")
@@ -308,11 +314,13 @@ open class RtspHandler(
                     isMirrorSession = false
                     activeStreamTypes.clear()
                     setupCount = 0
+                    ApLat.mark("CLEANUP_BEGIN", "onStreamingStopped")
                     onStreamingStopped()
                 } finally {
                     // Cleared LAST: the accept loop hands the next connection the primary slot only
                     // once this one's shared state has been reset (connections now run concurrently).
                     activeClient = null
+                    ApLat.mark("ACTIVE_CLEARED", "primary slot freed")
                 }
             }
         }
@@ -328,6 +336,7 @@ open class RtspHandler(
      */
     private fun handleSideClient(socket: Socket) {
         val remote = socket.inetAddress?.hostAddress
+        runCatching { socket.tcpNoDelay = true }
         val sidePairing = PairingSession(PairingKeys.get(context))
         val sideFairPlay = FairPlay()
         try {
@@ -335,12 +344,14 @@ open class RtspHandler(
             val output = socket.getOutputStream()
             while (running && !socket.isClosed) {
                 val request = requestReader.read(input) ?: break
+                ApLat.mark("SIDE_REQ", "${request.method} ${request.uri} body=${request.bodyBytes.size}")
                 val path = request.uri.substringBefore("?")
                 Logger.i("AirPlay side connection ($remote): ${request.method} $path (${request.bodyBytes.size}B)")
                 if (request.isReverseRequest()) { serveReverseChannel(socket, request); return }
                 val cseq = request.headers["CSeq"]?.toIntOrNull() ?: 0
                 if (request.method !in SIDE_METHODS || (path.startsWith("/pair-") && path !in SIDE_PAIR_PATHS)) {
                     Logger.w("AirPlay side connection: ${request.method} $path needs its own session — 503 (already streaming)")
+                    ApLat.mark("SIDE_503", "${request.method} $path")
                     sendResponse(output, RtspResponse(503, "Service Unavailable", protocol = request.responseProtocol()), cseq)
                     break
                 }
@@ -395,6 +406,7 @@ open class RtspHandler(
      * closes it. The sender is now the HTTP server; its replies to our POST /event are drained.
      */
     private fun serveReverseChannel(socket: Socket, request: RtspRequest) {
+        runCatching { socket.tcpNoDelay = true }
         val sessionId = request.header("X-Apple-Session-ID")
         Logger.i("POST /reverse — PTTH event channel up (session=$sessionId purpose=${request.header("X-Apple-Purpose")})")
         try {
@@ -1221,6 +1233,7 @@ open class RtspHandler(
             outputStream.write(wire)
         }
         outputStream.flush()
+        ApLat.mark("RESP", "${response.statusCode} ${response.statusMessage} proto=${response.protocol} cseq=$cseq body=${wire.size}B")
     }
 
     private fun sendServiceUnavailable(socket: Socket) {

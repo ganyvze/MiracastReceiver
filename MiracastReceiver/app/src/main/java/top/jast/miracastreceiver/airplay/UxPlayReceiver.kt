@@ -31,6 +31,7 @@ internal class UxPlayReceiver(
     private val nativeWorker = Executors.newSingleThreadExecutor()
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val registrations = mutableListOf<NsdManager.RegistrationListener>()
+    private var queryBridge: MdnsQueryBridge? = null
     @Volatile private var discoveryGeneration = 0
     private var listeningPort = 0
     private var airplayTxtRecords: Map<String, String> = emptyMap()
@@ -157,6 +158,11 @@ internal class UxPlayReceiver(
     private fun publishDiscovery() {
         register(name, "_airplay._tcp", listeningPort, airplayTxtRecords)
         register(raopServicePrefix + name, "_raop._tcp", listeningPort, raopTxtRecords)
+        queryBridge?.stop()
+        queryBridge = MdnsQueryBridge(
+            context,
+            listOf("_airplay._tcp.local", "_raop._tcp.local")
+        ).also { it.start() }
     }
 
     fun updateDisplayName(newName: String) = main.post {
@@ -164,6 +170,8 @@ internal class UxPlayReceiver(
         name = newName
         if (listeningPort == 0) return@post
         discoveryGeneration++
+        queryBridge?.stop()
+        queryBridge = null
         registrations.forEach { listener -> runCatching { nsd.unregisterService(listener) } }
         registrations.clear()
         publishDiscovery()
@@ -233,6 +241,8 @@ internal class UxPlayReceiver(
     private fun releaseDiscovery() {
         discoveryGeneration++
         listeningPort = 0
+        queryBridge?.stop()
+        queryBridge = null
         registrations.forEach { runCatching { nsd.unregisterService(it) } }
         registrations.clear()
         multicastLock?.release()

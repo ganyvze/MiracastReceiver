@@ -11,8 +11,10 @@ import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Bitmap
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.view.Display
 import android.os.Handler
 import android.os.Looper
 import android.view.PixelCopy
@@ -21,6 +23,7 @@ import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.LruCache
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
@@ -62,7 +65,9 @@ import top.jast.miracastreceiver.airplay.StreamStats
 import top.jast.miracastreceiver.airplay.UxPlaySubtitles
 import top.jast.miracastreceiver.miracast.RtpReceiver
 import top.jast.miracastreceiver.util.AccentTheme
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.AppSettings
+import top.jast.miracastreceiver.util.LastCastArtworkStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -85,9 +90,11 @@ class PlayerActivity : AppCompatActivity() {
         const val ACTION_REPLACED = "top.jast.miracastreceiver.PLAYBACK_REPLACED"
         const val EXTRA_MEDIA_URI = "media_uri"
         const val EXTRA_MEDIA_TITLE = "media_title"
+        const val EXTRA_MEDIA_COVER = "media_cover"
         const val EXTRA_MEDIA_URIS = "media_uris"
         const val EXTRA_MEDIA_TITLES = "media_titles"
         const val EXTRA_START_INDEX = "start_index"
+        const val EXTRA_START_POSITION_MS = "start_position_ms"
         const val EXTRA_IS_AIRPLAY_MIRROR = "is_airplay_mirror"
 
         // Miracast 额外参数
@@ -129,12 +136,12 @@ class PlayerActivity : AppCompatActivity() {
         /** 预览进度模式：最后一次按键后多久自动完成跳转 */
         private const val PREVIEW_IDLE_COMMIT_MS = 1_000L
 
-        /** 进度预览框宽度 */
-        private const val PREVIEW_BOX_WIDTH_DP = 220
+        /** 进度预览框宽度（在当前尺寸基础上放大到 1.1 倍） */
+        private const val PREVIEW_BOX_WIDTH_DP = 145
 
         /** 进度预览框高度范围：竖屏片源也不至于占掉半屏 */
-        private const val PREVIEW_BOX_MIN_HEIGHT_DP = 96
-        private const val PREVIEW_BOX_MAX_HEIGHT_DP = 150
+        private const val PREVIEW_BOX_MIN_HEIGHT_DP = 64
+        private const val PREVIEW_BOX_MAX_HEIGHT_DP = 99
 
         /** 缩略图预加载第一轮：进度条上每 10 秒一张 */
         private const val THUMBNAIL_PRIMARY_STEP_MS = 10_000L
@@ -163,6 +170,18 @@ class PlayerActivity : AppCompatActivity() {
 
         /** 缩略图以 JPEG 字节缓存，避免整段视频的位图占用大量内存 */
         private const val THUMBNAIL_JPEG_QUALITY = 70
+
+        /** 屏幕宽度未知时，胶片条左右各预取的缩略图数量 */
+        private const val PREVIEW_SIDE_THUMBNAIL_FALLBACK = 2
+
+        /** 预览用的已解码位图缓存数量：需覆盖宽屏两侧所有小图，避免补帧时把主图挤掉 */
+        private const val PREVIEW_BITMAP_CACHE_SIZE = 24
+
+        /** 上次投屏进度最多每隔多久落盘一次，播放器被系统回收时也能接着播 */
+        private const val LAST_CAST_SAVE_INTERVAL_MS = 10_000L
+
+        /** 距离片尾不足该时长时，下次继续视为已看完，从头播放 */
+        private const val LAST_CAST_FINISH_MARGIN_MS = 5_000L
 
         /** 加载圆圈下方的速度刷新间隔 */
         private const val LOADING_SPEED_INTERVAL_MS = 500L
@@ -264,16 +283,31 @@ class PlayerActivity : AppCompatActivity() {
     private var previewIdleJob: Job? = null
     private var previewDecodeJob: Job? = null
     private var previewDecodeSeq = 0
-    private var previewDecodedAt = -1L
-    private var previewDecodedBitmap: Bitmap? = null
     private var isSeekKeyDown = false
-    private lateinit var previewFrameBox: FrameLayout
-    private lateinit var previewFrameImage: ImageView
+    private lateinit var previewFilmstrip: SeekFilmstripView
+    private val previewBitmapCache = object : LruCache<Long, Bitmap>(PREVIEW_BITMAP_CACHE_SIZE) {}
 
     // 缩略图按时间点缓存为 JPEG 字节：先 10 秒一张，全部完成后补 5、15、25… 秒
     private val thumbnailCache = TreeMap<Long, ByteArray>()
     private var thumbnailPreloadJob: Job? = null
     private var thumbnailCompletedFor: String? = null
+
+    /** 第一轮（10 秒一张）预加载已完成，胶片条可以显示两侧小缩略图 */
+    private var thumbnailPrimaryPassComplete = false
+
+    /** 从“继续上次投屏”进入时待跳转的位置，只对本次首个媒体项生效 */
+    private var pendingStartPositionMs = 0L
+    private var lastCastSavedAt = 0L
+
+    /** stopPlayback 已经把最终进度写入记录，后续 onStop/onDestroy 不要再用 0 覆盖 */
+    private var lastCastFinalized = false
+
+    /** 已请求过截帧的位置，避免 onStop/onDestroy 对同一位置重复取帧 */
+    private var lastArtworkCapturePositionMs = -1L
+
+    /** 新投屏真正进入 READY 后再清空并重建胶囊图片，避免加载失败时误删上一次的封面 */
+    private var artworkSessionPending = false
+    private var pendingCoverUrl: String? = null
 
     private var isDialogShowing = false
     private var okLongPressJob: Job? = null
@@ -404,8 +438,9 @@ class PlayerActivity : AppCompatActivity() {
                 progressBar.height / 2f + gapPx + tvLoadingSpeed.height / 2f
         }
         speedIndicator = findViewById(R.id.tv_speed_indicator)
-        previewFrameBox = findViewById(R.id.preview_frame_box)
-        previewFrameImage = findViewById(R.id.preview_frame_image)
+        previewFilmstrip = findViewById(R.id.seek_filmstrip)
+        previewFilmstrip.stepMs = THUMBNAIL_PRIMARY_STEP_MS
+        previewFilmstrip.accentColor = AccentTheme.currentColor(this)
 
         // 控制条播放中会周期性（约每秒）用真实播放位置刷新进度条。预览进度模式下
         // 必须在该回调里同步把预览位置写回去（同一帧内完成），否则进度条会跟着播放走动。
@@ -509,6 +544,8 @@ class PlayerActivity : AppCompatActivity() {
                                 adaptOrientationToVideo()
                                 startProgressUpdates()
                                 maybeStartThumbnailPreload()
+                                startLastCastArtworkSession()
+                                rememberLastCast()
                             }
                             Player.STATE_ENDED -> {
                                 Timber.d("Player state: ENDED")
@@ -701,24 +738,25 @@ class PlayerActivity : AppCompatActivity() {
 
     // ─── 预览帧与预览框 ────────────────────────────────────────────────────
 
-    /** 预览框宽度固定、高度按视频比例换算，悬浮在进度条所选位置的正上方。 */
+    /** 胶片条横向锚定在进度条所选位置，主缩略图保持在屏幕内。 */
     private fun positionPreviewFrameBox(target: Long) {
         val bar = playerView.findViewById<View?>(R.id.exo_progress) ?: return
         val duration = player?.duration?.takeIf { it > 0 } ?: return
         val root = findViewById<View>(android.R.id.content) ?: return
         if (bar.width <= 0 || root.width <= 0) return
         updatePreviewBoxSize()
-        val boxWidth = previewFrameBox.layoutParams.width
-        val boxHeight = previewFrameBox.layoutParams.height
+        val (boxWidth, boxHeight) = previewBoxSizePx()
         if (boxWidth <= 0 || boxHeight <= 0) return
         val fraction = (target.toFloat() / duration).coerceIn(0f, 1f)
         val barLocation = IntArray(2).also(bar::getLocationOnScreen)
         val rootLocation = IntArray(2).also(root::getLocationOnScreen)
         val margin = dp(8)
-        val centerX = barLocation[0] - rootLocation[0] + (bar.width * fraction).toInt()
-        val maxLeft = (root.width - boxWidth - margin).coerceAtLeast(margin)
-        previewFrameBox.x = (centerX - boxWidth / 2).coerceIn(margin, maxLeft).toFloat()
-        previewFrameBox.y = (barLocation[1] - rootLocation[1] - boxHeight - margin).toFloat()
+        val rawCenterX = barLocation[0] - rootLocation[0] + bar.width * fraction
+        val minCenterX = margin + boxWidth / 2f
+        val maxCenterX = (root.width - margin - boxWidth / 2f).coerceAtLeast(minCenterX)
+        previewFilmstrip.setViewportWidth(root.width)
+        previewFilmstrip.setAnchorX(rawCenterX.coerceIn(minCenterX, maxCenterX))
+        previewFilmstrip.y = (barLocation[1] - rootLocation[1] - boxHeight - margin).toFloat()
     }
 
     private fun previewBoxSizePx(): Pair<Int, Int> {
@@ -736,11 +774,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun updatePreviewBoxSize() {
         val (width, height) = previewBoxSizePx()
-        val params = previewFrameBox.layoutParams
-        if (params.width != width || params.height != height) {
-            params.width = width
+        previewFilmstrip.setCenterSize(width, height)
+        val params = previewFilmstrip.layoutParams
+        if (params.height != height) {
             params.height = height
-            previewFrameBox.layoutParams = params
+            previewFilmstrip.layoutParams = params
         }
     }
 
@@ -795,7 +833,7 @@ class PlayerActivity : AppCompatActivity() {
                         consecutiveFailures = 0
                         thumbnailCache[position] = bytes
                         // 预览框正开着时，用新到的缩略图刷新“最近一张”
-                        previewPositionMs?.let { showNearestPreviewThumbnail(it) }
+                        previewPositionMs?.let { showNearestPreviewThumbnail(it, animate = false) }
                     } else {
                         consecutiveFailures++
                         if (consecutiveFailures >= THUMBNAIL_MAX_CONSECUTIVE_FAILURES) {
@@ -807,6 +845,11 @@ class PlayerActivity : AppCompatActivity() {
                     delay(THUMBNAIL_PRELOAD_INTERVAL_MS)
                 }
                 if (aborted || !isActive) break
+                // 第一轮 10 秒一张全部完成，胶片条可以显示两侧的小缩略图
+                if (passIndex == 0) {
+                    thumbnailPrimaryPassComplete = true
+                    previewPositionMs?.let { showNearestPreviewThumbnail(it, animate = false) }
+                }
                 Timber.i("Thumbnail preload pass %d complete", passIndex + 1)
             }
             if (!aborted && isActive) {
@@ -828,52 +871,95 @@ class PlayerActivity : AppCompatActivity() {
         previewDecodeJob?.cancel()
         previewDecodeJob = null
         previewDecodeSeq++
-        previewDecodedAt = -1L
-        previewDecodedBitmap = null
+        previewBitmapCache.evictAll()
         thumbnailCache.clear()
         thumbnailCompletedFor = null
+        thumbnailPrimaryPassComplete = false
+        if (::previewFilmstrip.isInitialized) {
+            previewFilmstrip.showSideFrames = false
+            hidePreviewFrameBox()
+        }
     }
 
     /**
-     * 在已加载的缩略图中找离 [positionMs] 最近的一张：超出 ±10 秒就隐藏预览框，
-     * 不再现场取帧。
+     * 显示选中位置附近的胶片条。第一轮缩略图未加载完时只显示一张主图；
+     * 加载完后主图左右再带出相邻位置的小缩略图。
+     *
+     * @param animate 是否播放滑动/缩放动画（按键移动时开启，补帧刷新时关闭）
      */
-    private fun showNearestPreviewThumbnail(positionMs: Long) {
+    private fun showNearestPreviewThumbnail(positionMs: Long, animate: Boolean = true) {
         if (previewPositionMs == null) return
-        val entry = findNearestThumbnail(positionMs)
-        if (entry == null) {
+        // 先按当前位置摆好胶片条，visibleSideCount() 需要最新的屏幕宽度和锚点
+        previewPositionMs?.let { positionPreviewFrameBox(it) }
+        val positions = previewFramePositions(positionMs)
+        if (positions.isEmpty()) {
             previewDecodeJob?.cancel()
             previewDecodeJob = null
             previewDecodeSeq++
             hidePreviewFrameBox()
             return
         }
-        val cached = previewDecodedBitmap
-        if (entry.key == previewDecodedAt && cached != null) {
-            showPreviewFrame(cached)
-            return
-        }
         previewDecodeJob?.cancel()
         val seq = ++previewDecodeSeq
-        val bytes = entry.value
         previewDecodeJob = lifecycleScope.launch {
-            val bitmap = withContext(Dispatchers.IO) {
-                runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+            fun push(animateFrames: Boolean) {
+                // 主图（离选中位置最近的一帧）还没解码完成时先不刷新，
+                // 否则会把远处的小图误当成主图显示
+                if (previewBitmapCache.get(positions.first()) == null) return
+                val frames = positions.mapNotNull { position ->
+                    previewBitmapCache.get(position)?.let { SeekFilmstripView.Frame(position, it) }
+                }
+                if (frames.isEmpty()) return
+                previewFilmstrip.showSideFrames = thumbnailPrimaryPassComplete
+                previewFilmstrip.setFrames(positionMs, frames, animateFrames)
+                previewFilmstrip.visibility = View.VISIBLE
+                previewPositionMs?.let { positionPreviewFrameBox(it) }
             }
-            if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) {
-                bitmap?.recycle()
-                return@launch
+            // 先用已解码的帧立即出图，缺的帧在后台补上后逐张刷新
+            push(animate)
+            for (position in positions) {
+                if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) return@launch
+                if (previewBitmapCache.get(position) != null) continue
+                val bytes = thumbnailCache[position] ?: continue
+                val bitmap = withContext(Dispatchers.IO) {
+                    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+                }
+                if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) {
+                    return@launch
+                }
+                if (bitmap != null) {
+                    previewBitmapCache.put(position, bitmap)
+                    push(false)
+                }
             }
-            if (bitmap == null) {
-                hidePreviewFrameBox()
-                return@launch
-            }
-            val old = previewDecodedBitmap
-            previewDecodedAt = entry.key
-            previewDecodedBitmap = bitmap
-            showPreviewFrame(bitmap)
-            if (old != null && old !== bitmap) old.recycle()
         }
+    }
+
+    /**
+     * 主图取离选中位置最近的第一轮缩略图；两侧按 10 秒间隔取相邻位置，
+     * 数量由屏幕宽度决定（直到最外侧的小图滑出屏幕）。
+     * 第一轮未完成或附近没有缓存时退回单张预览。
+     */
+    private fun previewFramePositions(targetMs: Long): List<Long> {
+        if (!thumbnailPrimaryPassComplete) {
+            return listOfNotNull(findNearestThumbnail(targetMs)?.key)
+        }
+        val sideCount = if (::previewFilmstrip.isInitialized) {
+            previewFilmstrip.visibleSideCount()
+        } else {
+            PREVIEW_SIDE_THUMBNAIL_FALLBACK
+        }
+        val step = THUMBNAIL_PRIMARY_STEP_MS
+        val centerIndex = Math.round(targetMs.toDouble() / step)
+        val positions = ArrayList<Long>(sideCount * 2 + 1)
+        for (offset in -sideCount..sideCount) {
+            val position = (centerIndex + offset) * step
+            if (thumbnailCache.containsKey(position)) positions.add(position)
+        }
+        if (positions.isEmpty()) findNearestThumbnail(targetMs)?.let { positions.add(it.key) }
+        // 主图优先解码：先离选中位置最近的，再依次向两侧补小图
+        positions.sortBy { abs(it - targetMs) }
+        return positions
     }
 
     private fun findNearestThumbnail(positionMs: Long): Map.Entry<Long, ByteArray>? {
@@ -938,15 +1024,10 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showPreviewFrame(bitmap: Bitmap) {
-        previewFrameImage.setImageBitmap(bitmap)
-        previewFrameBox.visibility = View.VISIBLE
-        previewPositionMs?.let { positionPreviewFrameBox(it) }
-    }
-
     private fun hidePreviewFrameBox() {
-        previewFrameBox.visibility = View.GONE
-        previewFrameImage.setImageDrawable(null)
+        if (!::previewFilmstrip.isInitialized) return
+        previewFilmstrip.visibility = View.GONE
+        previewFilmstrip.clear()
     }
 
     private fun formatTimeMs(ms: Long): String {
@@ -1127,6 +1208,9 @@ class PlayerActivity : AppCompatActivity() {
         // 换源/换会话时先丢掉上一个内容的预览状态、缩略图与预加载任务
         cancelPreviewSeek()
         resetThumbnailCache()
+        // 镜像会话不走媒体播放，不会重建胶囊图片
+        artworkSessionPending = false
+        pendingCoverUrl = null
         findViewById<SubtitleView>(R.id.airplay_subtitles).apply {
             setCues(emptyList())
             visibility = View.GONE
@@ -1187,6 +1271,20 @@ class PlayerActivity : AppCompatActivity() {
         playlist = list.filter { it.isNotBlank() }
         playlistTitles = titles
         currentIndex = intent?.getIntExtra(EXTRA_START_INDEX, 0)?.coerceIn(0, (playlist.size - 1).coerceAtLeast(0)) ?: 0
+        // 「继续上次投屏」带进来的续播位置，只对本次首个媒体项生效
+        pendingStartPositionMs = intent?.getLongExtra(EXTRA_START_POSITION_MS, 0L) ?: 0L
+
+        // 从胶囊续播时保留上一次的封面/截帧；图片投屏不写入上次投屏记录，也不要动原来的封面
+        val isResume = intent?.getStringExtra(EXTRA_SOURCE_TYPE) == "RESUME"
+        val firstUri = playlist.firstOrNull()
+        val isImageCast = firstUri != null && isImageUri(firstUri)
+        lastArtworkCapturePositionMs = -1L
+        artworkSessionPending = playlist.isNotEmpty() && !isResume && !isImageCast
+        pendingCoverUrl = if (artworkSessionPending) {
+            intent?.getStringExtra(EXTRA_MEDIA_COVER)
+        } else {
+            null
+        }
 
         if (playlist.isNotEmpty()) {
             playCurrent()
@@ -1207,6 +1305,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun startAirPlayMirrorPlayback() {
         Timber.i("Starting AirPlay mirror playback")
+        ApLat.mark("PLAYER_MIRROR_BEGIN", "")
+        requestBestDisplayMode()
         isAirPlayMirrorSession = true
         isMiracastSession = false
         // AirPlay 镜像由发送端决定画面方向，不再提供右下角旋转按钮
@@ -1234,6 +1334,38 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
+     * 把手屏镜像窗口切到面板的最大显示模式（通常是 3840x2160@60）。
+     *
+     * Android TV 的窗口合成层默认可能只有 1080p：SurfaceView 里的 4K 视频会先被系统缩到
+     * 1080p，再由电视放大回 4K，文字和细线明显发虚。preferredDisplayModeId 让窗口直接
+     * 跑在 4K 模式，硬解输出的 4K 帧走 HWC 视频层直出。已经是最大模式时不做切换。
+     */
+    private fun requestBestDisplayMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val display = (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+            ?.getDisplay(Display.DEFAULT_DISPLAY) ?: return
+        // Display.getMode() may be null on devices without mode support (minSdk 21 handled above).
+        val current = display.mode ?: return
+        val modes = display.supportedModes
+        // 优先 16:9（3840x2160），避免选到 DCI 4096x2160 之类的模式给画面加黑边。
+        val candidates = modes.filter {
+            it.physicalWidth.toLong() * 9 == it.physicalHeight.toLong() * 16
+        }.ifEmpty { modes.toList() }
+        val best = candidates.maxWithOrNull(
+            compareBy<Display.Mode> { it.physicalWidth.toLong() * it.physicalHeight }
+                .thenBy { it.refreshRate }
+        ) ?: return
+        if (best.modeId == current.modeId) return
+        if (best.physicalWidth < current.physicalWidth || best.physicalHeight < current.physicalHeight) return
+        val attrs = window.attributes
+        attrs.preferredDisplayModeId = best.modeId
+        window.attributes = attrs
+        Timber.i("Requested display mode ${best.physicalWidth}x${best.physicalHeight}" +
+            "@${best.refreshRate}Hz (was ${current.physicalWidth}x${current.physicalHeight}" +
+            "@${current.refreshRate}Hz)")
+    }
+
+    /**
      * 把镜像 SurfaceView 的 Surface 发布给解码器。AirPlay 镜像和 Miracast 共用这一块
      * Surface —— 两者都是「解码器直接送显」的实时镜像，不经过 ExoPlayer。
      *
@@ -1251,6 +1383,7 @@ class PlayerActivity : AppCompatActivity() {
         fun publish(holder: SurfaceHolder) {
             mirrorHolderSurface = holder.surface.takeIf { it.isValid }
             updateMirrorSurfaceTarget()
+            ApLat.mark("SURFACE", "valid=${mirrorSurface != null}")
             Timber.i("Mirror surface ${if (mirrorSurface == null) "not ready" else "ready"}")
             tvStatus.text = if (mirrorSurface == null) waitingText else activeText
         }
@@ -1358,6 +1491,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun playMedia(uri: String) {
         Timber.i("Playing media: $uri")
+        lastCastFinalized = false
         resetThumbnailCache()
         isMiracastSession = false
         isAirPlayMirrorSession = false
@@ -1394,7 +1528,13 @@ class PlayerActivity : AppCompatActivity() {
                 player?.volume = intent.getFloatExtra(CastPlayerBridge.VOLUME, 1f).coerceIn(0f, 1f)
                 player?.playWhenReady = intent.getBooleanExtra(CastPlayerBridge.AUTOPLAY, true)
                 reportCastState()
-            } else player?.play()
+            } else {
+                if (pendingStartPositionMs > 0) {
+                    player?.seekTo(pendingStartPositionMs)
+                    pendingStartPositionMs = 0L
+                }
+                player?.play()
+            }
             updateScreenOn()
         } catch (e: Exception) {
             screenOnSessionActive = false
@@ -2060,6 +2200,7 @@ class PlayerActivity : AppCompatActivity() {
         streamInfoJob?.cancel()
         streamInfoJob = null
         pauseThumbnailPreload()
+        if (!lastCastFinalized) rememberLastCast(captureArtwork = true)
         reportPlaybackPosition()
     }
 
@@ -2077,6 +2218,11 @@ class PlayerActivity : AppCompatActivity() {
     private fun stopPlayback(endCastSession: Boolean = false) {
         screenOnSessionActive = false
         finishSeekRepeatAcceleration()
+        // 先记录进度并抓取胶囊图片，再清空缩略图缓存
+        if (!lastCastFinalized) {
+            rememberLastCast(captureArtwork = true)
+            lastCastFinalized = true
+        }
         cancelPreviewSeek()
         resetThumbnailCache()
         stopImageSlideShow()
@@ -2108,6 +2254,7 @@ class PlayerActivity : AppCompatActivity() {
         val currentPlayer = player ?: return
         val position = currentPlayer.currentPosition
         val duration = currentPlayer.duration.takeIf { it > 0 } ?: 0L
+        maybeRememberLastCast(position)
 
         // 发送广播以更新 DLNA renderer 状态
         val intent = Intent("top.jast.miracastreceiver.ACTION_UPDATE_POSITION").apply {
@@ -2117,6 +2264,57 @@ class PlayerActivity : AppCompatActivity() {
             setPackage(packageName)
         }
         sendBroadcast(intent)
+    }
+
+    /**
+     * 记录最后一次可续播的投屏链接与进度，供主界面「继续上次投屏」使用。
+     * 镜像会话、图片和本地 URI 不参与记录。
+     */
+    private fun rememberLastCast(positionMs: Long? = null, captureArtwork: Boolean = false) {
+        if (isMirrorSession() || isCurrentImage()) return
+        val uri = mediaUri ?: return
+        if (!uri.startsWith("http://") && !uri.startsWith("https://")) return
+        val current = player
+        val duration = current?.duration?.takeIf { it > 0 } ?: 0L
+        var position = positionMs ?: current?.currentPosition ?: 0L
+        if (position < 0) position = 0L
+        val watchedPosition = position
+        // 已经播到片尾的视为看完，下次从头开始，而不是一进去就结束
+        if (duration > 0 && position >= duration - LAST_CAST_FINISH_MARGIN_MS) position = 0L
+        AppSettings.saveLastCast(this, uri, mediaTitle, position)
+        lastCastSavedAt = SystemClock.elapsedRealtime()
+        if (captureArtwork) captureLastCastFrame(watchedPosition)
+    }
+
+    /** 真正开始播放新内容后，重建胶囊图片：优先下载元数据封面，失败则由退出截帧兜底。 */
+    private fun startLastCastArtworkSession() {
+        if (!artworkSessionPending) return
+        artworkSessionPending = false
+        val cover = pendingCoverUrl
+        pendingCoverUrl = null
+        LastCastArtworkStore.newSession(this)
+        if (!cover.isNullOrBlank()) LastCastArtworkStore.saveCover(this, cover)
+    }
+
+    /** 没有封面时，保存退出位置附近的画面作为胶囊的圆形图片。 */
+    private fun captureLastCastFrame(positionMs: Long) {
+        if (isMirrorSession() || isCurrentImage()) return
+        val uri = mediaUri ?: return
+        if (!uri.startsWith("http://") && !uri.startsWith("https://")) return
+        if (LastCastArtworkStore.hasCover(this)) return
+        if (abs(positionMs - lastArtworkCapturePositionMs) < 2_000L) return
+        lastArtworkCapturePositionMs = positionMs
+        // 预加载缓存里通常已有位置附近的帧，可直接落盘，省去退出时再联网取帧
+        val cached = findNearestThumbnail(positionMs)?.value
+        LastCastArtworkStore.saveFrame(this, uri, positionMs, cached)
+    }
+
+    private fun maybeRememberLastCast(positionMs: Long) {
+        if (mediaUri == null || isMirrorSession() || isCurrentImage()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastCastSavedAt < LAST_CAST_SAVE_INTERVAL_MS) return
+        if (player?.isPlaying != true) return
+        rememberLastCast(positionMs)
     }
 
     /**
@@ -2184,6 +2382,7 @@ class PlayerActivity : AppCompatActivity() {
         updatePublishedMirrorSurface(mirrorSurfaceToken, null, null)
         mirrorTextureSurface?.release()
         mirrorTextureSurface = null
+        if (!lastCastFinalized) rememberLastCast(captureArtwork = true)
         player?.release()
         player = null
         reportPlaybackStopped(endCastSession = isFinishing && !castStoppedBySender)

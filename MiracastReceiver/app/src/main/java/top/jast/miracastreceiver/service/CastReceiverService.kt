@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import top.jast.miracastreceiver.R
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.cast.CastPlayerBridge
 import top.jast.miracastreceiver.cast.GoogleCastReceiver
 import top.jast.miracastreceiver.airplay.AirPlayCapabilities
@@ -188,6 +189,7 @@ class CastReceiverService : Service() {
             videoSurfaceProvider = { top.jast.miracastreceiver.ui.PlayerActivity.airPlaySurface },
             onStateChanged = { state ->
                 Timber.i("AirPlay state: $state")
+                ApLat.mark("UI_STATE", "state=$state")
                 if (state == top.jast.miracastreceiver.airplay.AirPlayState.CONNECTED && !airPlayPlayerStarted) {
                     airPlayPlayerStarted = true
                     val intent = Intent(this, top.jast.miracastreceiver.ui.PlayerActivity::class.java).apply {
@@ -195,7 +197,9 @@ class CastReceiverService : Service() {
                         putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_IS_AIRPLAY_MIRROR, true)
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                     }
+                    ApLat.mark("UI_LAUNCH", "PlayerActivity")
                     startActivity(intent)
+                    ApLat.mark("UI_LAUNCH_RETURNED", "")
                 }
             },
             onSessionEnded = {
@@ -334,6 +338,10 @@ class CastReceiverService : Service() {
                     putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_MEDIA_URI, uri)
                 }
                 putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_MEDIA_TITLE, extractTitle(metadata))
+                putExtra(
+                    top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_MEDIA_COVER,
+                    resolveCoverUrl(uri, extractCover(metadata))
+                )
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
             startActivity(intent)
@@ -432,6 +440,32 @@ class CastReceiverService : Service() {
         val titlePattern = Regex("<dc:title>(.*?)</dc:title>", RegexOption.IGNORE_CASE)
         val match = titlePattern.find(metadata)
         return match?.groupValues?.getOrNull(1) ?: getString(R.string.title_dlna)
+    }
+
+    /** 从 DIDL-Lite 元数据里取封面地址（upnp:albumArtURI），没有就返回 null。 */
+    private fun extractCover(metadata: String): String? {
+        val patterns = listOf(
+            Regex("<upnp:albumArtURI[^>]*>(.*?)</upnp:albumArtURI>", RegexOption.IGNORE_CASE),
+            Regex("<albumArtURI[^>]*>(.*?)</albumArtURI>", RegexOption.IGNORE_CASE)
+        )
+        for (pattern in patterns) {
+            val value = pattern.find(metadata)?.groupValues?.getOrNull(1)?.trim()
+            if (!value.isNullOrEmpty()) {
+                return value
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+            }
+        }
+        return null
+    }
+
+    /** 封面可能是相对地址，按媒体地址补全成绝对 URL。 */
+    private fun resolveCoverUrl(mediaUri: String, cover: String?): String? {
+        if (cover.isNullOrBlank()) return null
+        return runCatching { java.net.URI(mediaUri).resolve(cover).toString() }.getOrDefault(cover)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

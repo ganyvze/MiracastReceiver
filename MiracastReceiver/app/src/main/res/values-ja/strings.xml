@@ -125,4 +125,5 @@
     <string name="castplus_exit">投影を停止</string>
     <string name="receiver_default_name">リビングのテレビ</string>
     <string name="subtitles_follow_sender">送信側の端末で字幕を選択してください。</string>
+    <string name="resume_last_cast">前回のキャストを続ける</string>
 </resources>

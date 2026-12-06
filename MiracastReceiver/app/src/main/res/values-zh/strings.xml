@@ -114,4 +114,5 @@
     <!-- Receiver status and AirPlay controls -->
     <string name="receiver_default_name">客厅电视</string>
     <string name="subtitles_follow_sender">请在发送端设备选择字幕。</string>
+    <string name="resume_last_cast">继续上次投屏</string>
 </resources>

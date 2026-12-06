@@ -59,6 +59,9 @@ class MdnsService(
     private var airPlayListener: NsdManager.RegistrationListener? = null
     private var raopListener: NsdManager.RegistrationListener? = null
 
+    // 系统 NsdManager 在本机型上收不到组播查询，由该桥代为应答
+    private var queryBridge: MdnsQueryBridge? = null
+
     // Count of how many services have confirmed registration.
     // Only when both reach 2 do we emit AirPlayState.ADVERTISING.
     @Volatile
@@ -98,6 +101,13 @@ class MdnsService(
 
         registerAirPlayService(effectiveName)
         registerRaopService(effectiveName)
+
+        // 不再只依赖系统 mDNS：部分电视的系统响应器收不到 5353 组播查询
+        queryBridge?.stop()
+        queryBridge = MdnsQueryBridge(
+            context,
+            listOf("$SERVICE_TYPE_AIRPLAY.local", "$SERVICE_TYPE_RAOP.local")
+        ).also { it.start() }
     }
 
     /**
@@ -111,6 +121,8 @@ class MdnsService(
     fun stop() {
         Logger.i("Stopping mDNS advertising")
         try {
+            queryBridge?.stop()
+            queryBridge = null
             airPlayListener?.let { nsdManager.unregisterService(it) }
             raopListener?.let { nsdManager.unregisterService(it) }
         } catch (e: Exception) {

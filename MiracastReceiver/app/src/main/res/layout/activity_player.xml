@@ -162,23 +162,14 @@
         tools:text="5.0倍速中"
         tools:visibility="visible" />
 
-    <!-- 预览进度模式的画面预览框：悬浮在进度条所选位置的正上方，显示该位置那一帧 -->
-    <FrameLayout
-        android:id="@+id/preview_frame_box"
-        android:layout_width="220dp"
+    <!-- 预览进度模式的胶片条：中间主缩略图 + 两侧相邻位置的小缩略图，
+         悬浮在进度条所选位置的正上方（两侧小图在第一轮缩略图加载完成后出现） -->
+    <top.jast.miracastreceiver.ui.SeekFilmstripView
+        android:id="@+id/seek_filmstrip"
+        android:layout_width="match_parent"
         android:layout_height="124dp"
-        android:background="@drawable/bg_seek_preview_frame"
-        android:clipToOutline="true"
-        android:padding="2dp"
-        android:visibility="gone">
-
-        <ImageView
-            android:id="@+id/preview_frame_image"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:contentDescription="@null"
-            android:scaleType="fitCenter" />
-    </FrameLayout>
+        android:importantForAccessibility="no"
+        android:visibility="gone" />
 
     <!-- 错误提示 -->
     <TextView

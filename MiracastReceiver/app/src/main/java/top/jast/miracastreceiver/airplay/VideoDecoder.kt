@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.Logger
 
 /**
@@ -84,6 +85,8 @@ class VideoDecoder(private val outputSurface: Surface) {
      * @param height    Video height in pixels (from SDP)
      * @param mimeType  AVC by default; HEVC for a negotiated hvcC configuration
      * @param vpsBytes  Annex-B VPS required by HEVC; SPS/PPS are also Annex-B
+     * @param enforceSdrBt709  AirPlay mirroring is always SDR BT.709 limited-range; Miracast can
+     *   carry other color spaces, so only AirPlay opts into the explicit color aspects.
      */
     fun initialize(
         spsBytes: ByteArray,
@@ -91,7 +94,8 @@ class VideoDecoder(private val outputSurface: Surface) {
         width: Int,
         height: Int,
         mimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC,
-        vpsBytes: ByteArray? = null
+        vpsBytes: ByteArray? = null,
+        enforceSdrBt709: Boolean = false
     ) {
         if (isInitialized) {
             Logger.w("VideoDecoder.initialize() called twice — ignoring second call")
@@ -115,6 +119,7 @@ class VideoDecoder(private val outputSurface: Surface) {
 
         Logger.i("Initializing $mimeType decoder: ${actualWidth}x${actualHeight} " +
                  "(hint was ${width}x${height})")
+        ApLat.mark("CODEC_INIT", "mime=$mimeType ${actualWidth}x${actualHeight}")
 
         // Provisional size for StreamingScreen aspect-fit; replaced by the decoder's reported size.
         StreamStats.videoWidth = actualWidth
@@ -135,6 +140,14 @@ class VideoDecoder(private val outputSurface: Surface) {
             } else {
                 setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(spsBytes))
                 setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(ppsBytes))
+            }
+            // Without explicit color aspects some vendor decoders default to BT.601/full-range,
+            // which raises black to grey and shifts colours. AirPlay mirroring is SDR BT.709
+            // limited-range; Miracast keeps the bitstream VUI (it may carry other color spaces).
+            if (enforceSdrBt709) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
             // NOTE: do NOT set KEY_MAX_WIDTH/HEIGHT here — this SoC's MStar decoder rejects
             // adaptive playback (BadParameter / buffer-count failures) and produces banding.
@@ -176,6 +189,7 @@ class VideoDecoder(private val outputSurface: Surface) {
             configureAndStart(true)
         } catch (firstFailure: Exception) {
             Logger.w("VideoDecoder low-latency initialization failed; retrying without hints: ${firstFailure.message}")
+            ApLat.mark("CODEC_RETRY", "${firstFailure.message}")
             try {
                 configureAndStart(false)
             } catch (fallbackFailure: Exception) {
@@ -187,6 +201,7 @@ class VideoDecoder(private val outputSurface: Surface) {
         isInitialized = true
         startOutputThread()
         Logger.i("$mimeType decoder initialized successfully")
+        ApLat.mark("CODEC_READY", "mime=$mimeType")
     }
 
     /** 启动输出线程：阻塞等待解码完成的帧并立即送显。 */
@@ -194,13 +209,20 @@ class VideoDecoder(private val outputSurface: Surface) {
         outputRunning = true
         outputThread = Thread({
             val bufferInfo = MediaCodec.BufferInfo()
+            var firstRender = true
             while (outputRunning) {
                 val codec = mediaCodec ?: break
                 try {
                     // 阻塞等待而不是轮询：解码器一有输出就立刻返回，延迟最低
                     val index = codec.dequeueOutputBuffer(bufferInfo, OUTPUT_BUFFER_TIMEOUT_US)
                     when {
-                        index >= 0 -> codec.releaseOutputBuffer(index, true)
+                        index >= 0 -> {
+                            if (firstRender) {
+                                firstRender = false
+                                ApLat.mark("FIRST_RENDER", "pts=${bufferInfo.presentationTimeUs}")
+                            }
+                            codec.releaseOutputBuffer(index, true)
+                        }
                         index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ->
                             publishOutputSize(codec.outputFormat)
                         // INFO_TRY_AGAIN_LATER：超时无输出，继续等
@@ -239,11 +261,13 @@ class VideoDecoder(private val outputSurface: Surface) {
      *
      * @param nalUnit The raw NAL unit bytes (without the RTP header).
      * @param presentationTimeUs Presentation timestamp in microseconds (for A/V sync).
+     * @return true if the NAL was queued; false if it was dropped (decoder busy/error), in which
+     *   case the caller must resync at the next random-access frame.
      */
-    fun decodeNalUnit(nalUnit: ByteArray, presentationTimeUs: Long) {
+    fun decodeNalUnit(nalUnit: ByteArray, presentationTimeUs: Long): Boolean {
         val codec = mediaCodec ?: run {
             Logger.w("decodeNalUnit() called but decoder not initialized")
-            return
+            return false
         }
 
         try {
@@ -269,17 +293,20 @@ class VideoDecoder(private val outputSurface: Surface) {
                     presentationTimeUs,
                     0                  // flags: 0 = normal frame (not end-of-stream)
                 )
-            } else {
-                // No input buffer available — the decoder is catching up.
-                // Drop this NAL unit to avoid building up backlog (prefer low latency).
-                Logger.v("VideoDecoder: no input buffer available, dropping NAL unit")
+                return true
             }
+            // No input buffer available — the decoder is catching up.
+            // Drop this NAL unit to avoid building up backlog (prefer low latency).
+            Logger.v("VideoDecoder: no input buffer available, dropping NAL unit")
+            return false
         } catch (e: IllegalStateException) {
             // MediaCodec is now in the error state and cannot recover — flag for recreation.
             Logger.e("VideoDecoder entered error state — will recreate", e)
             isHealthy = false
+            return false
         } catch (e: Exception) {
             Logger.e("Error decoding NAL unit", e)
+            return false
         }
     }
 

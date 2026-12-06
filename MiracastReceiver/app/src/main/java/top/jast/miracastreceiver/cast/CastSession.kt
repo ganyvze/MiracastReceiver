@@ -8,7 +8,7 @@ import java.net.URI
 import java.util.UUID
 
 data class CastLoad(val token: String, val url: String, val title: String, val contentType: String,
-    val positionMs: Long, val autoplay: Boolean, val volume: Float)
+    val positionMs: Long, val autoplay: Boolean, val volume: Float, val coverUrl: String? = null)
 data class CastCommand(val token: String, val type: String, val value: Double = 0.0)
 data class CastPlaybackState(val token: String, val state: String, val positionMs: Long = 0,
     val durationMs: Long = 0, val idleReason: String? = null, val volume: Float = 1f)
@@ -106,9 +106,18 @@ class CastSession(private val load: (CastLoad) -> Unit, private val command: (Ca
                         token = UUID.randomUUID().toString()
                         media = info.deepCopy()
                         snapshot = CastPlaybackState(token!!, "BUFFERING", (seconds * 1000).toLong())
-                        load(CastLoad(token!!, url, info.getAsJsonObject("metadata")?.string("title", "Google Cast")
+                        val metadata = info.getAsJsonObject("metadata")
+                        val cover = metadata?.get("images")
+                            ?.takeIf { it.isJsonArray }
+                            ?.asJsonArray
+                            ?.firstOrNull { it.isJsonObject }
+                            ?.asJsonObject
+                            ?.get("url")
+                            ?.takeIf { it.isJsonPrimitive }
+                            ?.asString
+                        load(CastLoad(token!!, url, metadata?.string("title", "Google Cast")
                             ?: "Google Cast", contentType, (seconds * 1000).toLong(),
-                            payload.boolean("autoplay", true), effectiveVolume()))
+                            payload.boolean("autoplay", true), effectiveVolume(), cover))
                     }
                     "PLAY", "PAUSE" -> token?.let { command(CastCommand(it, type)) }
                     "SEEK" -> {

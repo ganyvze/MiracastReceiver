@@ -37,6 +37,7 @@ class CastPlayerBridge(private val context: Context) {
                     putExtra(PlayerActivity.EXTRA_SOURCE_TYPE, "CAST")
                     putExtra(PlayerActivity.EXTRA_MEDIA_URI, request.url)
                     putExtra(PlayerActivity.EXTRA_MEDIA_TITLE, request.title)
+                    putExtra(PlayerActivity.EXTRA_MEDIA_COVER, request.coverUrl)
                     putExtra(TOKEN, request.token)
                     putExtra(AUTOPLAY, request.autoplay)
                     putExtra(POSITION, request.positionMs)

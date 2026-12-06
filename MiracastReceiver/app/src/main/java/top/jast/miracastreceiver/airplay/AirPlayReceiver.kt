@@ -7,6 +7,7 @@ import top.jast.miracastreceiver.airplay.handshake.AirPlayNtpClient
 import top.jast.miracastreceiver.airplay.handshake.AudioStreamServer
 import top.jast.miracastreceiver.airplay.handshake.BufferedAudioServer
 import top.jast.miracastreceiver.airplay.handshake.MirrorStreamServer
+import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -356,15 +357,18 @@ class AirPlayReceiver(
      * in sender pickers immediately.
      */
     private fun onStreamingStopped() {
+        ApLat.mark("STREAM_STOP", "begin")
         if (urlVideoPlayer != null) {
             // 镜像中全屏视频切换为视频投送后，iPhone 会 TEARDOWN 镜像流（甚至断开控制连接），
             // 但视频由电视独立播放，不能跟着停。只释放镜像相关资源，视频结束时再完整收尾。
             Logger.i("Mirror session ended while URL video is playing — keeping the video")
             releaseMediaComponents(keepUrlVideo = true)
+            ApLat.mark("STREAM_STOP", "keep url video")
             return
         }
         Logger.i("Streaming stopped — releasing media components")
         releaseMediaComponents()
+        ApLat.mark("STREAM_STOP", "media released")
         lifecycle.sessionEnded()
 
         scope.launch {
@@ -512,6 +516,7 @@ class AirPlayReceiver(
         onSenderNameChanged("AirPlay")
         emitState(AirPlayState.CONNECTED)
         Logger.i("Mirror keys set; eventPort=${event.localPort} timingPort=${ntp.localPort}")
+        ApLat.mark("MIRROR_KEYS", "eventPort=${event.localPort} timingPort=${ntp.localPort} remote=${remoteAddress.hostAddress}")
         return event.localPort to ntp.localPort
     }
 
@@ -527,7 +532,10 @@ class AirPlayReceiver(
         return MirrorStreamServer(aesKey, ecdhSecret, streamConnectionId, videoSurfaceProvider, width, height)
             .also { mirrorServer = it; it.start(scope); videoPlaying = true; emitNowPlaying() }
             .dataPort
-            .also { Logger.i("Mirror data server started on port $it") }
+            .also {
+                Logger.i("Mirror data server started on port $it")
+                ApLat.mark("MIRROR_DATA", "port=$it")
+            }
     }
 
     /** Mirror SETUP audio stream (type 96): start the AAC-ELD / AAC-LC / ALAC audio server. @return (dataPort, controlPort). */
@@ -540,6 +548,7 @@ class AirPlayReceiver(
         audioPlaying = true
         emitNowPlaying()
         Logger.i("Mirror audio server started: dataPort=${server.dataPort} controlPort=${server.controlPort}")
+        ApLat.mark("MIRROR_AUDIO", "data=${server.dataPort} ctrl=${server.controlPort}")
         return server.dataPort to server.controlPort
     }
 
@@ -646,6 +655,7 @@ class AirPlayReceiver(
 
     /** Clears the video NAL callback, closes the audio socket, and releases media components. */
     private fun releaseMediaComponents(keepUrlVideo: Boolean = false) {
+        ApLat.mark("RELEASE_MEDIA", "begin")
         rtspHandler?.onVideoNalUnit = null
         try { audioSocket?.close() } catch (e: Exception) { /* non-fatal */ }
         audioSocket = null
@@ -683,6 +693,7 @@ class AirPlayReceiver(
         videoPlaying = false
         clearNowPlayingMetadata()
         emitNowPlaying()
+        ApLat.mark("RELEASE_MEDIA", "end")
     }
 
     /** Pushes the current now-playing state out: a [NowPlayingInfo] when audio plays without video, else null. */

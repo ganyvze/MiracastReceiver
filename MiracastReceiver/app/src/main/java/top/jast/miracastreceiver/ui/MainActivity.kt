@@ -9,21 +9,35 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
+import android.widget.ImageView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.bumptech.glide.Glide
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import top.jast.miracastreceiver.R
 import top.jast.miracastreceiver.discovery.DeviceInfoProvider
 import top.jast.miracastreceiver.discovery.MdnsAdvertiser
 import top.jast.miracastreceiver.service.CastReceiverService
 import top.jast.miracastreceiver.util.AccentTheme
 import top.jast.miracastreceiver.util.AppSettings
+import top.jast.miracastreceiver.util.LastCastArtworkStore
 import top.jast.miracastreceiver.utils.NetworkUtils
 import timber.log.Timber
+import java.util.concurrent.TimeUnit
 import android.widget.TextView
 import android.widget.Button
+import android.widget.LinearLayout
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
 
@@ -38,6 +52,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDeviceName: TextView
     private lateinit var tvDeviceIp: TextView
     private lateinit var tvWifiName: TextView
+    private lateinit var lastCastPill: LinearLayout
+    private lateinit var ivLastCastArtwork: CircleImageView
+    private lateinit var ivLastCastPlay: ImageView
+    private var lastCastCheckJob: Job? = null
+
+    /** 检测上次投屏链接用：短超时，避免首页长时间等待。 */
+    private val lastCastHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     /** 页面创建时应用的主题色/背景快照，用于从设置页返回时判断是否需要 recreate */
     private var appliedAccentIndex = -1
@@ -139,6 +167,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (::tvWifiName.isInitialized) refreshWifiName()
+        if (::lastCastPill.isInitialized) refreshLastCastPill()
         if (!wifiPermissionPending) promptOverlayPermissionIfNeeded()
     }
 
@@ -216,6 +245,85 @@ class MainActivity : AppCompatActivity() {
         // 设置设备名称
         val deviceName = deviceInfoProvider.getDeviceName()
         tvDeviceName.text = deviceName
+
+        // 上次投屏仍然可播放时，在首页显示继续入口
+        lastCastPill = findViewById(R.id.last_cast_pill)
+        ivLastCastArtwork = findViewById(R.id.iv_last_cast_artwork)
+        ivLastCastPlay = findViewById(R.id.iv_last_cast_play)
+        lastCastPill.setOnClickListener { resumeLastCast() }
+    }
+
+    /**
+     * 读取上次投屏记录并检测链接是否仍然有效，有效才显示胶囊。
+     * 检测在 IO 线程进行，链接失效（403/404、域名过期等）时保持隐藏。
+     */
+    private fun refreshLastCastPill() {
+        lastCastCheckJob?.cancel()
+        val last = AppSettings.getLastCast(this)
+        if (last == null) {
+            lastCastPill.visibility = View.GONE
+            return
+        }
+        lastCastPill.visibility = View.GONE
+        bindLastCastArtwork()
+        lastCastCheckJob = lifecycleScope.launch {
+            val reachable = withContext(Dispatchers.IO) { isCastUrlReachable(last.uri) }
+            if (!isActive) return@launch
+            if (reachable) {
+                // 胶囊只显示「继续上次投屏」，片名留给无障碍描述，避免出现「DLNA 投屏」等占位字样
+                lastCastPill.contentDescription = getString(R.string.resume_last_cast) +
+                    (last.title?.takeIf { it.isNotBlank() }?.let { " $it" } ?: "")
+                lastCastPill.visibility = View.VISIBLE
+            } else {
+                lastCastPill.visibility = View.GONE
+                Timber.i("Last cast link is no longer reachable: ${last.uri}")
+            }
+        }
+    }
+
+    private fun resumeLastCast() {
+        val last = AppSettings.getLastCast(this) ?: return
+        lastCastPill.visibility = View.GONE
+        startActivity(Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_MEDIA_URI, last.uri)
+            putExtra(PlayerActivity.EXTRA_MEDIA_TITLE, last.title)
+            putExtra(PlayerActivity.EXTRA_START_POSITION_MS, last.positionMs)
+            putExtra(PlayerActivity.EXTRA_SOURCE_TYPE, "RESUME")
+        })
+    }
+
+    /** 胶囊左侧圆形图：优先封面，没有封面就用上次退出位置的画面。 */
+    private fun bindLastCastArtwork() {
+        val artwork = LastCastArtworkStore.existingArtwork(this)
+        if (artwork != null) {
+            ivLastCastPlay.visibility = View.GONE
+            Glide.with(this)
+                .load(artwork)
+                .centerCrop()
+                .into(ivLastCastArtwork)
+        } else {
+            Glide.with(this).clear(ivLastCastArtwork)
+            ivLastCastArtwork.setImageDrawable(null)
+            ivLastCastPlay.visibility = View.VISIBLE
+        }
+    }
+
+    /**
+     * 先发 HEAD；部分服务器不支持 HEAD 或按方法返回 403，再用带 Range 的 GET 探测，
+     * 只要能拿到成功/重定向响应就认为链接仍然有效（416 表示资源存在但范围不可满足）。
+     */
+    private fun isCastUrlReachable(uri: String): Boolean {
+        if (!uri.startsWith("http://") && !uri.startsWith("https://")) return false
+        val headReachable = runCatching {
+            lastCastHttpClient.newCall(Request.Builder().url(uri).head().build())
+                .execute().use { it.isSuccessful || it.isRedirect }
+        }.getOrDefault(false)
+        if (headReachable) return true
+        return runCatching {
+            lastCastHttpClient.newCall(
+                Request.Builder().url(uri).header("Range", "bytes=0-0").get().build()
+            ).execute().use { it.isSuccessful || it.isRedirect || it.code == 416 }
+        }.getOrDefault(false)
     }
 
     private fun checkNetworkAndStart() {

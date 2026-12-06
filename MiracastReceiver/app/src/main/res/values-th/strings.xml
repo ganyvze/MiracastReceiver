@@ -125,4 +125,5 @@
     <string name="castplus_exit">หยุดแคสต์</string>
     <string name="receiver_default_name">ทีวีห้องนั่งเล่น</string>
     <string name="subtitles_follow_sender">เลือกคำบรรยายบนอุปกรณ์ที่ส่งภาพ</string>
+    <string name="resume_last_cast">เล่นการแคสต์ล่าสุดต่อ</string>
 </resources>

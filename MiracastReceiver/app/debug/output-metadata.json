@@ -4,7 +4,7 @@
     "type": "APK",
     "kind": "Directory"
   },
-  "applicationId": "top.jast.miracastreceiver",
+  "applicationId": "top.jast.miracastreceiver.dbg",
   "variantName": "debug",
   "elements": [
     {

@@ -79,6 +79,16 @@ object AppSettings {
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_LANGUAGE = "language"
     private const val KEY_RETURN_TO_APP_AFTER_CAST = "return_to_app_after_cast"
+    private const val KEY_LAST_CAST_URI = "last_cast_uri"
+    private const val KEY_LAST_CAST_TITLE = "last_cast_title"
+    private const val KEY_LAST_CAST_POSITION = "last_cast_position"
+
+    /** 上一次可续播的投屏内容。 */
+    data class LastCast(
+        val uri: String,
+        val title: String?,
+        val positionMs: Long
+    )
 
     // 本地界面新增的播放/外观设置
     private const val KEY_SEEK_USE_PERCENT = "seek_use_percent"
@@ -131,6 +141,36 @@ object AppSettings {
 
     fun setReturnToAppAfterCast(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_RETURN_TO_APP_AFTER_CAST, enabled).apply()
+    }
+
+    /** 读取上次投屏内容；没有记录或不是网络链接时返回 null。 */
+    fun getLastCast(context: Context): LastCast? {
+        val uri = prefs(context).getString(KEY_LAST_CAST_URI, null)
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: return null
+        return LastCast(
+            uri = uri,
+            title = prefs(context).getString(KEY_LAST_CAST_TITLE, null),
+            positionMs = prefs(context).getLong(KEY_LAST_CAST_POSITION, 0L)
+        )
+    }
+
+    /** 记录最后一次投屏链接；只保存可在电视端直接重新拉流的 http(s) 地址。 */
+    fun saveLastCast(context: Context, uri: String, title: String?, positionMs: Long) {
+        if (!uri.startsWith("http://") && !uri.startsWith("https://")) return
+        prefs(context).edit()
+            .putString(KEY_LAST_CAST_URI, uri)
+            .putString(KEY_LAST_CAST_TITLE, title)
+            .putLong(KEY_LAST_CAST_POSITION, positionMs.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun clearLastCast(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_LAST_CAST_URI)
+            .remove(KEY_LAST_CAST_TITLE)
+            .remove(KEY_LAST_CAST_POSITION)
+            .apply()
     }
 
     fun isSeekByPercent(context: Context): Boolean = prefs(context).getBoolean(KEY_SEEK_USE_PERCENT, false)

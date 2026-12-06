@@ -54,6 +54,8 @@ object AirPlayCapabilities {
         if (hardwareHevc4k) select(width, height)?.maxFps ?: 30 else 60
 
     // ScreenMultiCodec (bit 42) enables the HEVC configuration packets macOS sends for 4K.
+    // The model string is NOT the gate for 4K: senders choose HEVC from this bit plus displays[],
+    // and UxPlay proves it by advertising AppleTV3,2 while still mirroring 4K HEVC.
     val features: Long get() = 0x1E5A7FFFF7L or (if (hardwareHevc4k) 1L shl 42 else 0L)
     val featuresTxt: String get() = "0x${(features and 0xFFFFFFFFL).toString(16)},0x${(features ushr 32).toString(16)}"
 }
