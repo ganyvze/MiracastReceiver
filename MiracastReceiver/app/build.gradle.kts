@@ -21,7 +21,8 @@ android {
 
     defaultConfig {
         applicationId = "top.jast.miracastreceiver"
-        minSdk = 21
+        // media3 1.11.1（含 FrameExtractor）要求 minSdk 23
+        minSdk = 23
         targetSdk = 36
         versionCode = 22
         versionName = "1.2.14"
@@ -130,10 +131,13 @@ dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
 
     // Video Player - ExoPlayer
-    implementation("androidx.media3:media3-exoplayer:1.5.0")
-    implementation("androidx.media3:media3-exoplayer-hls:1.5.0")
-    implementation("androidx.media3:media3-ui:1.5.0")
-    implementation("androidx.media3:media3-common:1.5.0")
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.11.1")
+    implementation("androidx.media3:media3-ui:1.11.1")
+    implementation("androidx.media3:media3-common:1.11.1")
+    // 预览取帧：FrameExtractor（HLS/DASH 低码率取帧）
+    implementation("androidx.media3:media3-inspector-frame:1.11.1")
 
     // 图片 / GIF 加载（设置页自定义背景用，GIF 会自动播放）
     implementation("com.github.bumptech.glide:glide:4.16.0")

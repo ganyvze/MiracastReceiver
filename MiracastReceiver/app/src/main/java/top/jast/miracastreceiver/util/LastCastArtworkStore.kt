@@ -79,6 +79,8 @@ object LastCastArtworkStore {
      */
     fun saveFrame(context: Context, uri: String, positionMs: Long, cachedJpeg: ByteArray?) {
         if (hasCover(context)) return
+        // HLS/DASH 清单不能交给 MediaMetadataRetriever；没有现成缩略图时直接放弃
+        if (cachedJpeg == null && isAdaptivePreviewUri(uri)) return
         val session = sessionId.get()
         val request = frameRequestId.incrementAndGet()
         scope.launch {

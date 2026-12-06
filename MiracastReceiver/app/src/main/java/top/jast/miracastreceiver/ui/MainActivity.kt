@@ -18,6 +18,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.bumptech.glide.Glide
+import com.bumptech.glide.load.engine.DiskCacheStrategy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
@@ -297,8 +298,12 @@ class MainActivity : AppCompatActivity() {
         val artwork = LastCastArtworkStore.existingArtwork(this)
         if (artwork != null) {
             ivLastCastPlay.visibility = View.GONE
+            // 胶囊图片始终覆盖同一个文件路径；关闭 Glide 缓存，避免刷新后仍显示
+            // 第一次投屏时缓存的旧图（File 路径不变，Glide 默认按路径命中缓存）。
             Glide.with(this)
                 .load(artwork)
+                .skipMemoryCache(true)
+                .diskCacheStrategy(DiskCacheStrategy.NONE)
                 .centerCrop()
                 .into(ivLastCastArtwork)
         } else {

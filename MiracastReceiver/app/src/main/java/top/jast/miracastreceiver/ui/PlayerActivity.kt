@@ -1,3 +1,5 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package top.jast.miracastreceiver.ui
 
 import top.jast.miracastreceiver.util.VideoContent
@@ -42,18 +44,22 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.effect.Presentation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.inspector.frame.FrameExtractor
 import androidx.media3.ui.PlayerControlView
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -65,9 +71,16 @@ import top.jast.miracastreceiver.airplay.StreamStats
 import top.jast.miracastreceiver.airplay.UxPlaySubtitles
 import top.jast.miracastreceiver.miracast.RtpReceiver
 import top.jast.miracastreceiver.util.AccentTheme
+import top.jast.miracastreceiver.util.AdaptivePreviewMediaSourceFactory
 import top.jast.miracastreceiver.util.ApLat
 import top.jast.miracastreceiver.util.AppSettings
+import top.jast.miracastreceiver.util.CacheMediaDataSource
 import top.jast.miracastreceiver.util.LastCastArtworkStore
+import top.jast.miracastreceiver.util.LowestBitrateDashManifestParser
+import top.jast.miracastreceiver.util.LowestBitrateHlsPlaylistParserFactory
+import top.jast.miracastreceiver.util.PlaybackCache
+import top.jast.miracastreceiver.util.isAdaptivePreviewUri
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -75,10 +88,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.net.URL
 import java.util.TreeMap
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
@@ -162,6 +177,9 @@ class PlayerActivity : AppCompatActivity() {
         /** 相邻两张缩略图之间的间隔，避免预加载占满播放带宽 */
         private const val THUMBNAIL_PRELOAD_INTERVAL_MS = 150L
 
+        /** 快进/快退时等按键停顿这么久再发起真实取帧，跳过中间位置 */
+        private const val THUMBNAIL_PRIORITY_DEBOUNCE_MS = 150L
+
         /** 带宽估计低于此值时放慢预加载 */
         private const val THUMBNAIL_MIN_BANDWIDTH_BPS = 800_000L
 
@@ -176,6 +194,17 @@ class PlayerActivity : AppCompatActivity() {
 
         /** 预览用的已解码位图缓存数量：需覆盖宽屏两侧所有小图，避免补帧时把主图挤掉 */
         private const val PREVIEW_BITMAP_CACHE_SIZE = 24
+
+        /** 播放中每 4 秒采样一张已播画面，快退/快进时先秒出最近邻 */
+        private const val SAMPLED_FRAME_INTERVAL_MS = 4_000L
+        private const val SAMPLED_FRAME_WIDTH = 160
+        private const val SAMPLED_FRAME_HEIGHT = 90
+        private const val SAMPLED_FRAME_CACHE_SIZE = 64
+        private const val SAMPLED_FRAME_MATCH_WINDOW_MS = 5_000L
+
+        /** HLS/DASH 取帧统一缩到 180p，并只请求最低码率清单 */
+        private const val PREVIEW_EXTRACTOR_HEIGHT = 180
+        private const val PREVIEW_EXTRACT_TIMEOUT_MS = 10_000L
 
         /** 上次投屏进度最多每隔多久落盘一次，播放器被系统回收时也能接着播 */
         private const val LAST_CAST_SAVE_INTERVAL_MS = 10_000L
@@ -292,8 +321,49 @@ class PlayerActivity : AppCompatActivity() {
     private var thumbnailPreloadJob: Job? = null
     private var thumbnailCompletedFor: String? = null
 
-    /** 第一轮（10 秒一张）预加载已完成，胶片条可以显示两侧小缩略图 */
-    private var thumbnailPrimaryPassComplete = false
+    /** 预览进度打开时优先补齐胶片条窗口内的取帧任务（与后台预加载互斥） */
+    private var thumbnailPriorityJob: Job? = null
+
+    /** 优先取帧失败的位置，避免反复重试同一个取不出的时间点 */
+    private val thumbnailPriorityFailed = mutableSetOf<Long>()
+
+    /** 取帧共用同一个 HTTP 客户端：长度探测走 keep-alive，回退整段 URL 时也复用它 */
+    private val thumbnailHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** 当前 MP4 取帧用的缓存数据源；一次取帧一个实例，取消时立即断开读取 */
+    @Volatile
+    private var activeCacheMediaDataSource: CacheMediaDataSource? = null
+
+    /** 缓存路径取帧失败的地址：后续回退整段 URL，避免每次都先失败一遍 */
+    private val thumbnailCacheSourceUnsupported: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf())
+
+    /** HLS/DASH 取帧器：跨多次取帧复用，切换媒体时关闭 */
+    private var previewFrameExtractor: FrameExtractor? = null
+    private var previewFrameExtractorUri: String? = null
+    private var previewFrameExtractorFuture: ListenableFuture<FrameExtractor.Frame>? = null
+
+    /** 自适应流已确认无法取帧（如 DRM / SAMPLE-AES），后续直接画占位图 */
+    @Volatile
+    private var adaptivePreviewUnsupported = false
+
+    /** 播放中每 4 秒采样的已播画面（160x90 RGB_565），快退时先秒出最近邻 */
+    private val sampledFrames = object : LruCache<Long, Bitmap>(SAMPLED_FRAME_CACHE_SIZE) {}
+    private var frameSampleJob: Job? = null
+    private var lastSampledAt = 0L
+    private var sampledFrameGeneration = 0
+
+    /** 每次预览窗口变化递增，用来丢弃按旧位置取回的帧 */
+    private var thumbnailRequestGeneration = 0
+
+    /** 当前胶片条中心所在的 10 秒整点，用于判断是否需要中断旧请求 */
+    private var previewThumbnailCenterMs: Long? = null
 
     /** 从“继续上次投屏”进入时待跳转的位置，只对本次首个媒体项生效 */
     private var pendingStartPositionMs = 0L
@@ -509,14 +579,9 @@ class PlayerActivity : AppCompatActivity() {
             }
             .build()
 
-        // 浏览器投屏常给出 http 地址，CDN 会 301/302 跳到 https。ExoPlayer 的
-        // DefaultHttpDataSource 默认禁止跨协议重定向，会把 301 直接当成播放错误
-        // （上层只显示 “Source error”），因此这里显式允许。
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-        val mediaSourceFactory = DefaultMediaSourceFactory(
-            DefaultDataSource.Factory(this, httpDataSourceFactory)
-        )
+        // 主播放器写入共享缓存（DefaultHttpDataSource 已允许跨协议重定向，
+        // 避免 CDN 的 http→https 301 被当成播放错误），取帧器只读同一份缓存。
+        val mediaSourceFactory = DefaultMediaSourceFactory(PlaybackCache.playerDataSourceFactory(this))
 
         player = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector!!)
@@ -713,6 +778,8 @@ class PlayerActivity : AppCompatActivity() {
         previewPositionMs = null
         previewIdleJob?.cancel()
         previewIdleJob = null
+        previewThumbnailCenterMs = null
+        invalidateThumbnailRequest()
         player?.seekTo(target)
         hidePreviewFrameBox()
         reportPlaybackPosition()
@@ -727,6 +794,8 @@ class PlayerActivity : AppCompatActivity() {
         previewDecodeJob?.cancel()
         previewDecodeJob = null
         previewDecodeSeq++
+        previewThumbnailCenterMs = null
+        invalidateThumbnailRequest()
         hidePreviewFrameBox()
     }
 
@@ -792,6 +861,8 @@ class PlayerActivity : AppCompatActivity() {
         val currentPlayer = player ?: return
         if (!isPlayerVisible) return
         if (thumbnailPreloadJob?.isActive == true) return
+        // 预览优先取帧期间不启动后台预加载，避免两条取帧链路同时抢占带宽
+        if (thumbnailPriorityJob?.isActive == true) return
         if (isMirrorSession() || isCurrentImage()) return
         if (currentPlayer.currentMediaItem == null) return
         if (currentPlayer.playbackState != Player.STATE_READY) return
@@ -806,13 +877,23 @@ class PlayerActivity : AppCompatActivity() {
         thumbnailPreloadJob = lifecycleScope.launch {
             var consecutiveFailures = 0
             var aborted = false
-            // 四轮由疏到密逐轮执行：10 秒 → 5 秒 → 2 秒 → 1 秒，已加载的位置自动跳过
-            val passes = listOf(
-                generateSequence(THUMBNAIL_PRIMARY_STEP_MS) { it + THUMBNAIL_PRIMARY_STEP_MS },
-                generateSequence(THUMBNAIL_SECONDARY_OFFSET_MS) { it + THUMBNAIL_SECONDARY_STEP_MS },
-                generateSequence(THUMBNAIL_FINE_STEP_MS) { it + THUMBNAIL_FINE_STEP_MS },
-                generateSequence(THUMBNAIL_DENSE_STEP_MS) { it + THUMBNAIL_DENSE_STEP_MS }
-            )
+            // 胶片条只按 10 秒整点取图；渐进式片源再补更密的轮次。
+            // HLS/DASH 每张图都要拉低码率切片，不做超出界面需求的加密轮次。
+            val primaryPass = generateSequence(THUMBNAIL_PRIMARY_STEP_MS) {
+                it + THUMBNAIL_PRIMARY_STEP_MS
+            }
+            val passes = if (isAdaptivePreviewMedia(uri)) {
+                listOf(primaryPass)
+            } else {
+                listOf(
+                    primaryPass,
+                    generateSequence(THUMBNAIL_SECONDARY_OFFSET_MS) {
+                        it + THUMBNAIL_SECONDARY_STEP_MS
+                    },
+                    generateSequence(THUMBNAIL_FINE_STEP_MS) { it + THUMBNAIL_FINE_STEP_MS },
+                    generateSequence(THUMBNAIL_DENSE_STEP_MS) { it + THUMBNAIL_DENSE_STEP_MS }
+                )
+            }
             for ((passIndex, positions) in passes.withIndex()) {
                 for (position in positions.takeWhile { it < duration }) {
                     if (!isActive) return@launch
@@ -825,15 +906,13 @@ class PlayerActivity : AppCompatActivity() {
                     if (bandwidthEstimateBps in 1 until THUMBNAIL_MIN_BANDWIDTH_BPS) delay(1_000)
 
                     val (width, height) = previewBoxSizePx()
-                    val bytes = withContext(Dispatchers.IO) {
-                        extractThumbnailBytes(uri, position, width, height)
-                    }
+                    val bytes = extractThumbnailBytes(uri, position, width, height)
                     if (!isActive) return@launch
                     if (bytes != null) {
                         consecutiveFailures = 0
                         thumbnailCache[position] = bytes
                         // 预览框正开着时，用新到的缩略图刷新“最近一张”
-                        previewPositionMs?.let { showNearestPreviewThumbnail(it, animate = false) }
+                        previewPositionMs?.let { refreshPreviewFilmstrip(it, animate = false) }
                     } else {
                         consecutiveFailures++
                         if (consecutiveFailures >= THUMBNAIL_MAX_CONSECUTIVE_FAILURES) {
@@ -845,11 +924,6 @@ class PlayerActivity : AppCompatActivity() {
                     delay(THUMBNAIL_PRELOAD_INTERVAL_MS)
                 }
                 if (aborted || !isActive) break
-                // 第一轮 10 秒一张全部完成，胶片条可以显示两侧的小缩略图
-                if (passIndex == 0) {
-                    thumbnailPrimaryPassComplete = true
-                    previewPositionMs?.let { showNearestPreviewThumbnail(it, animate = false) }
-                }
                 Timber.i("Thumbnail preload pass %d complete", passIndex + 1)
             }
             if (!aborted && isActive) {
@@ -863,6 +937,12 @@ class PlayerActivity : AppCompatActivity() {
     private fun pauseThumbnailPreload() {
         thumbnailPreloadJob?.cancel()
         thumbnailPreloadJob = null
+        thumbnailPriorityJob?.cancel()
+        thumbnailPriorityJob = null
+        // 协程取消不会中断 MediaMetadataRetriever/FrameExtractor 的阻塞调用，
+        // 这里主动断开数据源，避免旧任务继续占着 IO 与网络
+        activeCacheMediaDataSource?.cancel()
+        previewFrameExtractorFuture?.cancel(true)
     }
 
     /** 切换媒体/退出播放时清空缩略图与解码状态。 */
@@ -874,21 +954,111 @@ class PlayerActivity : AppCompatActivity() {
         previewBitmapCache.evictAll()
         thumbnailCache.clear()
         thumbnailCompletedFor = null
-        thumbnailPrimaryPassComplete = false
+        thumbnailPriorityFailed.clear()
+        activeCacheMediaDataSource?.cancel()
+        activeCacheMediaDataSource = null
+        thumbnailCacheSourceUnsupported.clear()
+        previewFrameExtractorFuture?.cancel(true)
+        previewFrameExtractorFuture = null
+        runCatching { previewFrameExtractor?.close() }
+        previewFrameExtractor = null
+        previewFrameExtractorUri = null
+        adaptivePreviewUnsupported = false
+        sampledFrameGeneration++
+        sampledFrames.evictAll()
+        lastSampledAt = 0L
+        previewThumbnailCenterMs = null
+        thumbnailRequestGeneration++
         if (::previewFilmstrip.isInitialized) {
-            previewFilmstrip.showSideFrames = false
             hidePreviewFrameBox()
         }
     }
 
     /**
-     * 显示选中位置附近的胶片条。第一轮缩略图未加载完时只显示一张主图；
-     * 加载完后主图左右再带出相邻位置的小缩略图。
+     * 显示选中位置附近的胶片条：窗口内所有槽位立即铺开，已缓存的帧直接显示，
+     * 未加载的帧由胶片条画灰色占位图；缺失的帧交给优先取帧任务补齐。
      *
      * @param animate 是否播放滑动/缩放动画（按键移动时开启，补帧刷新时关闭）
      */
     private fun showNearestPreviewThumbnail(positionMs: Long, animate: Boolean = true) {
-        if (previewPositionMs == null) return
+        val positions = refreshPreviewFilmstrip(positionMs, animate)
+        if (positions.isEmpty()) return
+        // 中心位置变化说明窗口已经翻页：中断旧请求，只服务最新位置
+        if (positions.first() != previewThumbnailCenterMs) {
+            previewThumbnailCenterMs = positions.first()
+            invalidateThumbnailRequest()
+        }
+        if (positions.any { !thumbnailCache.containsKey(it) && it !in thumbnailPriorityFailed }) {
+            ensurePriorityThumbnails()
+        }
+    }
+
+    /** 让正在进行的取帧立即作废：缓存读取 / FrameExtractor 任务会被取消，旧结果自动丢弃。 */
+    private fun invalidateThumbnailRequest() {
+        thumbnailRequestGeneration++
+        activeCacheMediaDataSource?.cancel()
+        previewFrameExtractorFuture?.cancel(true)
+    }
+
+    /**
+     * 快进/快退时优先补齐胶片条窗口内的缩略图：先取离选中位置最近的一帧，
+     * 再依次向两侧补 10 秒整点；每取到一张立即刷新显示。
+     * 取帧期间暂停后台预加载，避免两条取帧链路同时抢占播放带宽。
+     */
+    private fun ensurePriorityThumbnails() {
+        if (thumbnailPriorityJob?.isActive == true) return
+        val uri = mediaUri ?: return
+        if (!canExtractPreviewFrame(uri)) return
+        pauseThumbnailPreload()
+        thumbnailPriorityJob = lifecycleScope.launch {
+            try {
+                var lastTarget = Long.MIN_VALUE
+                while (isActive) {
+                    val target = previewPositionMs ?: break
+                    // 位置还在快速变化时先等按键停顿，不去取中间位置的帧
+                    if (target != lastTarget) {
+                        lastTarget = target
+                        delay(THUMBNAIL_PRIORITY_DEBOUNCE_MS)
+                        if (previewPositionMs != target) continue
+                    }
+                    val position = previewFramePositions(target).firstOrNull {
+                        !thumbnailCache.containsKey(it) && it !in thumbnailPriorityFailed
+                    } ?: break
+                    // 正片缓冲时先暂停取帧，把带宽让给播放
+                    while (isActive && player?.playbackState == Player.STATE_BUFFERING) delay(500)
+                    if (!isActive) break
+                    val generation = thumbnailRequestGeneration
+                    val (width, height) = previewBoxSizePx()
+                    val bytes = extractThumbnailBytes(uri, position, width, height)
+                    if (!isActive) break
+                    if (bytes != null) {
+                        thumbnailCache[position] = bytes
+                        // 每加载完一张立即显示，占位图逐个换成缩略图
+                        previewPositionMs?.let { refreshPreviewFilmstrip(it, animate = false) }
+                    } else if (generation == thumbnailRequestGeneration) {
+                        // 只有确实失败才拉黑；被新按键取消的旧请求不算失败
+                        thumbnailPriorityFailed.add(position)
+                    }
+                }
+            } finally {
+                // 预览取帧结束（跳转完成或取消）后恢复后台预加载；
+                // 已被取消的旧任务不能清掉后来新建任务的引用
+                if (thumbnailPriorityJob === coroutineContext[Job]) {
+                    thumbnailPriorityJob = null
+                    if (isActive) maybeStartThumbnailPreload()
+                }
+            }
+        }
+    }
+
+    /**
+     * 把窗口内所有位置的帧推到胶片条（未加载的帧传空位图作灰色占位），
+     * 并逐张解码缓存里的 JPEG，解出一张刷新一张。
+     *
+     * @return 窗口内的所有位置，按离选中位置由近到远排序；为空表示无法预览
+     */
+    private fun refreshPreviewFilmstrip(positionMs: Long, animate: Boolean): List<Long> {
+        if (previewPositionMs == null) return emptyList()
         // 先按当前位置摆好胶片条，visibleSideCount() 需要最新的屏幕宽度和锚点
         previewPositionMs?.let { positionPreviewFrameBox(it) }
         val positions = previewFramePositions(positionMs)
@@ -897,53 +1067,50 @@ class PlayerActivity : AppCompatActivity() {
             previewDecodeJob = null
             previewDecodeSeq++
             hidePreviewFrameBox()
-            return
+            return emptyList()
         }
         previewDecodeJob?.cancel()
         val seq = ++previewDecodeSeq
         previewDecodeJob = lifecycleScope.launch {
             fun push(animateFrames: Boolean) {
-                // 主图（离选中位置最近的一帧）还没解码完成时先不刷新，
-                // 否则会把远处的小图误当成主图显示
-                if (previewBitmapCache.get(positions.first()) == null) return
-                val frames = positions.mapNotNull { position ->
-                    previewBitmapCache.get(position)?.let { SeekFilmstripView.Frame(position, it) }
+                val frames = positions.mapIndexed { index, position ->
+                    // 已解码的正式缩略图优先；还没有时用播放中采样的最近邻画面秒出图。
+                    // 中心槽位如果没有落在窗口内的采样，就用离选中位置最近的已播画面兜底。
+                    val bitmap = previewBitmapCache.get(position)
+                        ?: nearestSampledFrame(position)
+                        ?: if (index == 0) nearestSampledFrame(positionMs) else null
+                    SeekFilmstripView.Frame(position, bitmap)
                 }
-                if (frames.isEmpty()) return
-                previewFilmstrip.showSideFrames = thumbnailPrimaryPassComplete
                 previewFilmstrip.setFrames(positionMs, frames, animateFrames)
                 previewFilmstrip.visibility = View.VISIBLE
                 previewPositionMs?.let { positionPreviewFrameBox(it) }
             }
-            // 先用已解码的帧立即出图，缺的帧在后台补上后逐张刷新
+            // 先用已解码的帧和占位图立即出图，缺的帧在后台补上后逐张刷新
             push(animate)
             for (position in positions) {
-                if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) return@launch
+                if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) break
                 if (previewBitmapCache.get(position) != null) continue
                 val bytes = thumbnailCache[position] ?: continue
                 val bitmap = withContext(Dispatchers.IO) {
                     runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
                 }
-                if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) {
-                    return@launch
-                }
+                if (!isActive || seq != previewDecodeSeq || previewPositionMs == null) break
                 if (bitmap != null) {
                     previewBitmapCache.put(position, bitmap)
                     push(false)
                 }
             }
         }
+        return positions
     }
 
     /**
-     * 主图取离选中位置最近的第一轮缩略图；两侧按 10 秒间隔取相邻位置，
-     * 数量由屏幕宽度决定（直到最外侧的小图滑出屏幕）。
-     * 第一轮未完成或附近没有缓存时退回单张预览。
+     * 选中位置附近按 10 秒间隔取整的帧位置：主图取离选中位置最近的 10 秒整点，
+     * 两侧按屏幕宽度向左右展开到 10 秒整点；未加载的位置同样返回，由胶片条画占位图。
      */
     private fun previewFramePositions(targetMs: Long): List<Long> {
-        if (!thumbnailPrimaryPassComplete) {
-            return listOfNotNull(findNearestThumbnail(targetMs)?.key)
-        }
+        val uri = mediaUri ?: return emptyList()
+        if (!canExtractPreviewFrame(uri)) return emptyList()
         val sideCount = if (::previewFilmstrip.isInitialized) {
             previewFilmstrip.visibleSideCount()
         } else {
@@ -951,12 +1118,14 @@ class PlayerActivity : AppCompatActivity() {
         }
         val step = THUMBNAIL_PRIMARY_STEP_MS
         val centerIndex = Math.round(targetMs.toDouble() / step)
+        val duration = player?.duration?.takeIf { it > 0 }
         val positions = ArrayList<Long>(sideCount * 2 + 1)
         for (offset in -sideCount..sideCount) {
             val position = (centerIndex + offset) * step
-            if (thumbnailCache.containsKey(position)) positions.add(position)
+            if (position < 0) continue
+            if (duration != null && position >= duration) continue
+            positions.add(position)
         }
-        if (positions.isEmpty()) findNearestThumbnail(targetMs)?.let { positions.add(it.key) }
         // 主图优先解码：先离选中位置最近的，再依次向两侧补小图
         positions.sortBy { abs(it - targetMs) }
         return positions
@@ -970,58 +1139,308 @@ class PlayerActivity : AppCompatActivity() {
             ?.takeIf { abs(it.key - positionMs) <= THUMBNAIL_MATCH_WINDOW_MS }
     }
 
-    /** HLS 等取不到单帧的容器不做预览，避免出现一个无意义的空框。 */
-    private fun canExtractPreviewFrame(uri: String): Boolean =
-        !uri.contains(".m3u8", ignoreCase = true) &&
-            (uri.startsWith("http://") || uri.startsWith("https://") ||
-                uri.startsWith("content://") || uri.startsWith("file://"))
+    /** 在播放采样缓存里找离 [positionMs] 最近的已播画面；超出窗口不用，避免显示错位内容。 */
+    private fun nearestSampledFrame(positionMs: Long): Bitmap? {
+        val nearest = sampledFrames.snapshot().entries
+            .minByOrNull { abs(it.key - positionMs) } ?: return null
+        return nearest.value.takeIf { abs(nearest.key - positionMs) <= SAMPLED_FRAME_MATCH_WINDOW_MS }
+    }
+
+    /** 播放中按固定间隔采样已播画面，快退时无需联网即可先出图。 */
+    private fun startPlayedFrameSampling() {
+        if (frameSampleJob?.isActive == true) return
+        frameSampleJob = lifecycleScope.launch {
+            while (isActive) {
+                delay(1_000)
+                samplePlayedFrameIfNeeded()
+            }
+        }
+    }
+
+    private fun stopPlayedFrameSampling() {
+        frameSampleJob?.cancel()
+        frameSampleJob = null
+    }
+
+    private fun samplePlayedFrameIfNeeded() {
+        if (!isPlayerVisible || isMirrorSession() || isCurrentImage()) return
+        // 预览进度只移动进度条，正片仍在原位播放，继续采样可以覆盖这一段播放进度
+        val current = player ?: return
+        if (current.playbackState != Player.STATE_READY || !current.isPlaying) return
+        if (current.currentMediaItem == null || !current.isCurrentMediaItemSeekable) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSampledAt < SAMPLED_FRAME_INTERVAL_MS) return
+        lastSampledAt = now
+        capturePlayedFrame(current.currentPosition, sampledFrameGeneration)
+    }
+
+    /** 从当前视频输出取一张小图：SurfaceView 用 PixelCopy，TextureView 直接 getBitmap。 */
+    private fun capturePlayedFrame(positionMs: Long, generation: Int) {
+        // 旋转播放时画面输出到 overlay 层的 TextureView，优先从它取
+        val rotateTexture = exoRotateTexture
+        if (rotateTexture != null && rotateTexture.isAvailable &&
+            exoRotateLayer?.visibility == View.VISIBLE
+        ) {
+            rotateTexture.getBitmap(SAMPLED_FRAME_WIDTH, SAMPLED_FRAME_HEIGHT)?.let {
+                storeSampledFrame(positionMs, it, generation)
+            }
+            return
+        }
+        (playerView.videoSurfaceView as? TextureView)?.takeIf { it.isAvailable }?.let { texture ->
+            texture.getBitmap(SAMPLED_FRAME_WIDTH, SAMPLED_FRAME_HEIGHT)?.let {
+                storeSampledFrame(positionMs, it, generation)
+            }
+            return
+        }
+        if (Build.VERSION.SDK_INT < 24) return
+        val surfaceView = playerView.videoSurfaceView as? SurfaceView ?: return
+        val surface = surfaceView.holder.surface
+        if (!surface.isValid) return
+        val raw = Bitmap.createBitmap(
+            SAMPLED_FRAME_WIDTH, SAMPLED_FRAME_HEIGHT, Bitmap.Config.ARGB_8888
+        )
+        try {
+            PixelCopy.request(surface, raw, { result ->
+                if (result == PixelCopy.SUCCESS && !isDestroyed) {
+                    storeSampledFrame(positionMs, raw, generation)
+                } else {
+                    raw.recycle()
+                }
+            }, Handler(Looper.getMainLooper()))
+        } catch (_: IllegalArgumentException) {
+            raw.recycle()
+        }
+    }
+
+    /** 转成 160x90 的 RGB_565（约 28KB）；不主动 recycle，避免胶片条正在绘制时被回收。 */
+    private fun storeSampledFrame(positionMs: Long, source: Bitmap, generation: Int) {
+        val small = try {
+            source.copy(Bitmap.Config.RGB_565, false)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            source.recycle()
+        }
+        if (small != null && generation == sampledFrameGeneration) {
+            sampledFrames.put(positionMs, small)
+        }
+    }
+
+    /** 渐进式文件走系统取帧器；HLS/DASH 走 FrameExtractor；确认不可用时不再弹空框。 */
+    private fun canExtractPreviewFrame(uri: String): Boolean {
+        if (uri.startsWith("http://") || uri.startsWith("https://")) {
+            if (isAdaptivePreviewMedia(uri)) return !adaptivePreviewUnsupported
+            return true
+        }
+        return uri.startsWith("content://") || uri.startsWith("file://")
+    }
+
+    /** 路径或 MediaItem MIME 任一表明是 HLS/DASH，就绝不交给 MediaMetadataRetriever。 */
+    private fun isAdaptivePreviewMedia(uri: String): Boolean {
+        if (isAdaptivePreviewUri(uri)) return true
+        val mimeType = player?.currentMediaItem?.localConfiguration?.mimeType
+        return mimeType == MimeTypes.APPLICATION_M3U8 ||
+            mimeType == MimeTypes.APPLICATION_MPD
+    }
 
     /**
-     * 后台解码关键帧并压缩成 JPEG 字节。每次取帧都在 IO 线程里独立创建并释放 retriever，
-     * 不和其它协程共享句柄，避免连续取帧时互相踩到已释放的资源。
+     * 后台解码关键帧并压缩成 JPEG 字节。
+     *
+     * 渐进式片源沿用 MediaMetadataRetriever，但通过共享缓存数据源读取；
+     * HLS/DASH 使用 FrameExtractor，只请求最低码率清单并缩到 180p。
      */
-    private fun extractThumbnailBytes(uri: String, positionMs: Long, width: Int, height: Int): ByteArray? {
+    private suspend fun extractThumbnailBytes(
+        uri: String,
+        positionMs: Long,
+        width: Int,
+        height: Int,
+    ): ByteArray? {
         val bitmap = loadPreviewFrame(uri, positionMs, width, height) ?: return null
-        return try {
-            ByteArrayOutputStream().use { out ->
-                if (bitmap.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY, out)) {
-                    out.toByteArray()
-                } else null
+        return withContext(Dispatchers.IO) {
+            try {
+                ByteArrayOutputStream().use { out ->
+                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY, out)) {
+                        out.toByteArray()
+                    } else null
+                }
+            } finally {
+                bitmap.recycle()
             }
-        } finally {
-            bitmap.recycle()
+        }
+    }
+
+    private suspend fun loadPreviewFrame(
+        uri: String,
+        positionMs: Long,
+        width: Int,
+        height: Int,
+    ): Bitmap? {
+        if (isAdaptivePreviewMedia(uri)) {
+            return loadAdaptivePreviewFrame(uri, positionMs)
+        }
+        return withContext(Dispatchers.IO) {
+            loadProgressivePreviewFrame(uri, positionMs, width, height)
         }
     }
 
     /**
-     * 后台解码关键帧。API 27+ 直接解成缩略图大小，避免为一个小窗分配整帧大图
-     * （4K 片源单帧就有数十 MB）。
+     * MP4 等渐进式片源：系统取帧器通过共享缓存数据源随机读取。主播放器已缓冲的区间
+     * 直接命中缓存，未命中的区间由 CacheDataSource 按 Range 拉取；缓存路径失败时
+     * 回退整段 URL 再试一次。
      */
-    private fun loadPreviewFrame(uri: String, positionMs: Long, width: Int, height: Int): Bitmap? {
-        val retriever = MediaMetadataRetriever()
+    private fun loadProgressivePreviewFrame(
+        uri: String,
+        positionMs: Long,
+        width: Int,
+        height: Int,
+    ): Bitmap? {
+        fun decodeWith(configure: (MediaMetadataRetriever) -> Unit): Bitmap? {
+            val retriever = MediaMetadataRetriever()
+            return try {
+                configure(retriever)
+                val timeUs = positionMs * 1000
+                if (Build.VERSION.SDK_INT >= 27) {
+                    retriever.getScaledFrameAtTime(
+                        timeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        width.coerceAtLeast(1),
+                        height.coerceAtLeast(1)
+                    )
+                } else {
+                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+            } catch (t: Throwable) {
+                Timber.w(t, "Preview frame extraction failed at $positionMs ms")
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+        if (uri.startsWith("http://") || uri.startsWith("https://")) {
+            if (uri !in thumbnailCacheSourceUnsupported) {
+                val dataSource = runCatching {
+                    CacheMediaDataSource(
+                        uri,
+                        PlaybackCache.extractorDataSourceFactory(this),
+                        thumbnailHttpClient,
+                    ) { PlaybackCache.contentLength(this, uri) }
+                }.onFailure {
+                    Timber.w(it, "Unable to use shared cache for preview")
+                }.getOrNull()
+                if (dataSource != null) {
+                    activeCacheMediaDataSource = dataSource
+                    val bitmap = try {
+                        decodeWith { it.setDataSource(dataSource) }
+                    } finally {
+                        // 取帧可能被取消后已有新实例接管，只有自己还是当前实例时才清空引用
+                        if (activeCacheMediaDataSource === dataSource) {
+                            activeCacheMediaDataSource = null
+                        }
+                        dataSource.close()
+                    }
+                    if (bitmap != null) return bitmap
+                    // 被新按键取消的旧请求不算失败，也不回退
+                    if (dataSource.wasCancelled) return null
+                    // 缓存路径失败：回退整段 URL，成功后记住该地址不再尝试缓存路径
+                    val fallback = decodeWith { it.setDataSource(uri, emptyMap<String, String>()) }
+                    if (fallback != null) thumbnailCacheSourceUnsupported.add(uri)
+                    return fallback
+                }
+            }
+            return decodeWith { it.setDataSource(uri, emptyMap<String, String>()) }
+        }
+        return decodeWith { it.setDataSource(this, Uri.parse(uri)) }
+    }
+
+    /**
+     * HLS/DASH：FrameExtractor 使用只读缓存数据源与最低码率清单，CLOSEST_SYNC 只解
+     * 关键帧，效果链把画面缩到 180p。DRM/SAMPLE-AES 会失败，随后整条流降级为占位图。
+     */
+    private suspend fun loadAdaptivePreviewFrame(uri: String, positionMs: Long): Bitmap? {
+        val future = withContext(Dispatchers.Main) {
+            try {
+                obtainPreviewFrameExtractor(uri).getFrame(positionMs)
+            } catch (t: Throwable) {
+                Timber.w(t, "Unable to create preview frame extractor")
+                return@withContext null
+            }
+        } ?: return null
+        previewFrameExtractorFuture = future
         return try {
-            if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                retriever.setDataSource(uri, emptyMap<String, String>())
-            } else {
-                retriever.setDataSource(this, Uri.parse(uri))
-            }
-            val timeUs = positionMs * 1000
-            if (Build.VERSION.SDK_INT >= 27) {
-                retriever.getScaledFrameAtTime(
-                    timeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    width.coerceAtLeast(1),
-                    height.coerceAtLeast(1)
-                )
-            } else {
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
+            withContext(Dispatchers.IO) {
+                future.get(PREVIEW_EXTRACT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }.bitmap
         } catch (t: Throwable) {
-            Timber.w(t, "Preview frame extraction failed at $positionMs ms")
+            future.cancel(true)
+            when (t) {
+                is java.util.concurrent.TimeoutException,
+                is java.util.concurrent.CancellationException -> Unit
+
+                is java.util.concurrent.ExecutionException -> {
+                    val cause = t.cause ?: t
+                    if (isDrmPreviewFailure(cause)) {
+                        // DRM / SAMPLE-AES 无法用 FrameExtractor 解，整条流跳过预览
+                        adaptivePreviewUnsupported = true
+                    }
+                    Timber.w(cause, "Adaptive preview frame extraction failed")
+                }
+
+                else -> Timber.w(t, "Adaptive preview frame extraction failed")
+            }
             null
         } finally {
-            runCatching { retriever.release() }
+            if (previewFrameExtractorFuture === future) previewFrameExtractorFuture = null
         }
+    }
+
+    /** DRM/SAMPLE-AES 的失败不值得按位置重试，直接整条流降级为占位图。 */
+    private fun isDrmPreviewFailure(cause: Throwable): Boolean {
+        val chain = generateSequence(cause) { it.cause }.toList()
+        val playbackError = chain.filterIsInstance<PlaybackException>().firstOrNull()
+        if (playbackError?.errorCodeName?.startsWith("ERROR_CODE_DRM") == true) return true
+        return chain.any { error ->
+            val message = error.message ?: return@any false
+            message.contains("SAMPLE-AES", ignoreCase = true) ||
+                (error is PlaybackException && message.contains("DRM", ignoreCase = true))
+        }
+    }
+
+    /** 同一媒体复用取帧器；切换媒体时关闭旧的。只在主线程调用。 */
+    private fun obtainPreviewFrameExtractor(uri: String): FrameExtractor {
+        previewFrameExtractor?.let { if (previewFrameExtractorUri == uri) return it }
+        previewFrameExtractorFuture?.cancel(true)
+        previewFrameExtractorFuture = null
+        runCatching { previewFrameExtractor?.close() }
+        previewFrameExtractor = null
+
+        val dataSourceFactory = PlaybackCache.extractorDataSourceFactory(this)
+        val mediaSourceFactory = AdaptivePreviewMediaSourceFactory(
+            HlsMediaSource.Factory(dataSourceFactory)
+                .setPlaylistParserFactory(LowestBitrateHlsPlaylistParserFactory()),
+            DashMediaSource.Factory(dataSourceFactory)
+                .setManifestParser(LowestBitrateDashManifestParser())
+        )
+        // 沿用主播放器识别出的 MIME，避免无扩展名的 HLS/DASH 地址被工厂分错流
+        val mimeType = player?.currentMediaItem?.localConfiguration?.mimeType
+        val mediaItem = MediaItem.Builder()
+            .setUri(uri)
+            .apply {
+                if (mimeType == MimeTypes.APPLICATION_M3U8 ||
+                    mimeType == MimeTypes.APPLICATION_MPD
+                ) {
+                    setMimeType(mimeType)
+                }
+            }
+            .build()
+        val extractor = FrameExtractor.Builder(this, mediaItem)
+            .setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            .setEffects(listOf<Effect>(Presentation.createForHeight(PREVIEW_EXTRACTOR_HEIGHT)))
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+        previewFrameExtractorUri = uri
+        previewFrameExtractor = extractor
+        return extractor
     }
 
     private fun hidePreviewFrameBox() {
@@ -2184,6 +2603,7 @@ class PlayerActivity : AppCompatActivity() {
         if (isStreamInfoVisible) showStreamInfo()
         updateScreenOn()
         maybeStartThumbnailPreload()
+        startPlayedFrameSampling()
     }
 
     override fun onStop() {
@@ -2200,6 +2620,7 @@ class PlayerActivity : AppCompatActivity() {
         streamInfoJob?.cancel()
         streamInfoJob = null
         pauseThumbnailPreload()
+        stopPlayedFrameSampling()
         if (!lastCastFinalized) rememberLastCast(captureArtwork = true)
         reportPlaybackPosition()
     }
@@ -2306,6 +2727,8 @@ class PlayerActivity : AppCompatActivity() {
         lastArtworkCapturePositionMs = positionMs
         // 预加载缓存里通常已有位置附近的帧，可直接落盘，省去退出时再联网取帧
         val cached = findNearestThumbnail(positionMs)?.value
+        // 自适应流没有现成缩略图时不能用系统取帧器去解析清单
+        if (cached == null && isAdaptivePreviewMedia(uri)) return
         LastCastArtworkStore.saveFrame(this, uri, positionMs, cached)
     }
 
@@ -2364,6 +2787,7 @@ class PlayerActivity : AppCompatActivity() {
         cropSession++ // 丢弃退出前尚未返回的取帧结果。
         seekAccelJob?.cancel()
         seekAccelJob = null
+        stopPlayedFrameSampling()
         cancelPreviewSeek()
         resetThumbnailCache()
         super.onDestroy()

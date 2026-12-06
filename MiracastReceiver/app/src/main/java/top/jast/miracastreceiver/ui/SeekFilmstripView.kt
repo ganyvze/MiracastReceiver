@@ -27,7 +27,7 @@ class SeekFilmstripView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : View(context, attrs) {
 
-    /** 一帧缩略图；bitmap 为空表示尚未解码完成，本次不绘制。 */
+    /** 一帧缩略图；bitmap 为空表示尚未加载完成，绘制灰色占位图。 */
     class Frame(val positionMs: Long, val bitmap: Bitmap?)
 
     /** 缩略图的采样间隔，与预加载第一轮一致（10 秒）。 */
@@ -45,21 +45,28 @@ class SeekFilmstripView @JvmOverloads constructor(
     private var hasCenter = false
     private var animator: ValueAnimator? = null
 
-    /** 是否显示主图两侧的小缩略图：第一轮缩略图加载完成后才打开。 */
-    var showSideFrames = false
-        set(value) {
-            if (field == value) return
-            field = value
-            invalidate()
-        }
-
     private val density = resources.displayMetrics.density
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE6000000.toInt() }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF3B3B3B.toInt()
+    }
+    private val placeholderIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = 0xFF9E9E9E.toInt()
+    }
+    private val placeholderIconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF9E9E9E.toInt()
+    }
     private val frameRect = RectF()
     private val bitmapRect = RectF()
+    private val iconRect = RectF()
     private val clipPath = Path()
+    private val iconPath = Path()
 
     fun setCenterSize(width: Int, height: Int) {
         if (centerWidth == width && centerHeight == height) return
@@ -115,7 +122,7 @@ class SeekFilmstripView @JvmOverloads constructor(
         val center = newFrames.minByOrNull { abs(it.positionMs - targetMs) } ?: return
         val targetIndex = center.positionMs.toFloat() / stepMs
         val moved = abs(targetIndex - animatedIndex) > 0.01f
-        if (animateFrames && showSideFrames && hasCenter && moved) {
+        if (animateFrames && hasCenter && moved) {
             previousFrames = frames
             frames = newFrames
             startSlide(targetIndex)
@@ -176,11 +183,9 @@ class SeekFilmstripView @JvmOverloads constructor(
             abs(it.positionMs.toFloat() / stepMs - animatedIndex)
         }
         for (frame in ordered) {
-            val bitmap = frame.bitmap ?: continue
+            val bitmap = frame.bitmap
             val offset = frame.positionMs.toFloat() / stepMs - animatedIndex
             val distance = abs(offset)
-            // 第一轮缩略图未完成时只画主图；完成后再带出两侧
-            if (!showSideFrames && distance > 0.001f) continue
 
             val scale = scaleFor(distance)
             val halfWidth = centerWidth * scale / 2f
@@ -196,35 +201,75 @@ class SeekFilmstripView @JvmOverloads constructor(
             if (frameRect.right <= 0f || frameRect.left >= width) continue
             val radius = dp(12f) * scale
 
-            fillPaint.alpha = 0xE6
-            canvas.drawRoundRect(frameRect, radius, radius, fillPaint)
+            if (bitmap == null) {
+                // 尚未加载完成：灰色底 + “图片”标志占位，加载完成后原地替换
+                canvas.drawRoundRect(frameRect, radius, radius, placeholderPaint)
+                drawPlaceholderIcon(canvas, frameRect, scale)
+            } else {
+                fillPaint.alpha = 0xE6
+                canvas.drawRoundRect(frameRect, radius, radius, fillPaint)
 
-            canvas.save()
-            clipPath.reset()
-            clipPath.addRoundRect(frameRect, radius, radius, Path.Direction.CW)
-            canvas.clipPath(clipPath)
-            // 竖屏片源的缩略图比框窄，按 fitCenter 居中显示，避免被拉伸变形
-            val bitmapScale = minOf(
-                frameRect.width() / bitmap.width.coerceAtLeast(1),
-                frameRect.height() / bitmap.height.coerceAtLeast(1)
-            )
-            val bitmapWidth = bitmap.width * bitmapScale
-            val bitmapHeight = bitmap.height * bitmapScale
-            bitmapRect.set(
-                centerX - bitmapWidth / 2f,
-                centerY - bitmapHeight / 2f,
-                centerX + bitmapWidth / 2f,
-                centerY + bitmapHeight / 2f
-            )
-            bitmapPaint.alpha = 255
-            canvas.drawBitmap(bitmap, null, bitmapRect, bitmapPaint)
-            canvas.restore()
+                canvas.save()
+                clipPath.reset()
+                clipPath.addRoundRect(frameRect, radius, radius, Path.Direction.CW)
+                canvas.clipPath(clipPath)
+                // 竖屏片源的缩略图比框窄，按 fitCenter 居中显示，避免被拉伸变形
+                val bitmapScale = minOf(
+                    frameRect.width() / bitmap.width.coerceAtLeast(1),
+                    frameRect.height() / bitmap.height.coerceAtLeast(1)
+                )
+                val bitmapWidth = bitmap.width * bitmapScale
+                val bitmapHeight = bitmap.height * bitmapScale
+                bitmapRect.set(
+                    centerX - bitmapWidth / 2f,
+                    centerY - bitmapHeight / 2f,
+                    centerX + bitmapWidth / 2f,
+                    centerY + bitmapHeight / 2f
+                )
+                bitmapPaint.alpha = 255
+                canvas.drawBitmap(bitmap, null, bitmapRect, bitmapPaint)
+                canvas.restore()
+            }
 
             // 主图用主题色描边，两侧小图用白色细边
             strokePaint.strokeWidth = if (distance < 0.5f) dp(2f) else dp(1f)
             strokePaint.color = if (distance < 0.5f) accentColor else 0x55FFFFFF
             canvas.drawRoundRect(frameRect, radius, radius, strokePaint)
         }
+    }
+
+    /** 在占位框中央画一个“图片”标志：相框轮廓 + 太阳 + 山峦。 */
+    private fun drawPlaceholderIcon(canvas: Canvas, rect: RectF, scale: Float) {
+        val iconWidth = minOf(rect.width(), rect.height()) * PLACEHOLDER_ICON_RATIO
+        if (iconWidth <= 0f) return
+        val iconHeight = iconWidth * 0.78f
+        val left = rect.centerX() - iconWidth / 2f
+        val top = rect.centerY() - iconHeight / 2f
+        iconRect.set(left, top, left + iconWidth, top + iconHeight)
+
+        placeholderIconPaint.strokeWidth = dp(1.5f) * scale.coerceAtLeast(0.6f)
+        canvas.drawRoundRect(iconRect, dp(3f), dp(3f), placeholderIconPaint)
+
+        // 太阳
+        canvas.drawCircle(
+            left + iconWidth * 0.27f,
+            top + iconHeight * 0.27f,
+            iconWidth * 0.07f,
+            placeholderIconFillPaint
+        )
+        // 前后两座山
+        iconPath.reset()
+        iconPath.moveTo(left + iconWidth * 0.1f, top + iconHeight * 0.84f)
+        iconPath.lineTo(left + iconWidth * 0.38f, top + iconHeight * 0.44f)
+        iconPath.lineTo(left + iconWidth * 0.6f, top + iconHeight * 0.84f)
+        iconPath.close()
+        canvas.drawPath(iconPath, placeholderIconFillPaint)
+        iconPath.reset()
+        iconPath.moveTo(left + iconWidth * 0.46f, top + iconHeight * 0.84f)
+        iconPath.lineTo(left + iconWidth * 0.68f, top + iconHeight * 0.5f)
+        iconPath.lineTo(left + iconWidth * 0.9f, top + iconHeight * 0.84f)
+        iconPath.close()
+        canvas.drawPath(iconPath, placeholderIconFillPaint)
     }
 
     /** 中心 1.0，两侧固定为主图的 [SIDE_SCALE]；移动过程中在这两个尺寸间平滑过渡。 */
@@ -257,6 +302,9 @@ class SeekFilmstripView @JvmOverloads constructor(
 
         /** 两侧小缩略图固定为主图大小的 0.8 倍。 */
         const val SIDE_SCALE = 0.8f
+
+        /** 占位图“图片”标志的宽度相对缩略图框短边的比例。 */
+        const val PLACEHOLDER_ICON_RATIO = 0.34f
 
         /** 两侧最多取出多少个位置，防止超宽屏解码过多缩略图。 */
         const val MAX_SIDE_SLOTS = 8
